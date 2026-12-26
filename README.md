@@ -77,7 +77,9 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 .\scripts\release.ps1
 ```
 
-脚本将通过检查的 EXE 复制到 `dist\FoxUninstaller.exe`。对单文件运行 `--check` 只会检查窗口、图标和软件列表的初始化，返回码 0 表示通过。
+脚本将通过检查的 EXE 复制到 `dist\FoxUninstaller.exe`。对单文件运行 `--check` 会在内存中绘制首次加载画面和软件列表，并检查窗口与图标资源。返回码 0 表示通过。
+
+发布前建议在交互式 Windows 桌面上运行 `.\scripts\release.ps1 -TestLaunch`。它会显示真实窗口，等列表加载完毕，验证搜索、恢复列表和正常退出。只需复测已构建的程序时，可直接运行 `.\scripts\test-launch.ps1`。该检查只操作它自己启动的窗口。
 
 测试对真实卸载信息只读。写入测试使用项目 `target` 下的独立目录和以随机标识命名的临时 HKCU 注册表项，进程测试只启动测试程序自身作为模拟卸载器。目录链接测试可使用 Windows PowerShell 在测试目录中建立联接。可选的全列表只读检查仅打印汇总数字。
 

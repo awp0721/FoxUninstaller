@@ -1,6 +1,6 @@
 # Build from the project root so Cargo discovers .cargo/config.toml.
 [CmdletBinding()]
-param([switch]$Offline)
+param([switch]$Offline, [switch]$TestLaunch)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-FoxCargo {
@@ -24,6 +24,10 @@ try {
     $check = Start-Process -FilePath $exe.FullName -ArgumentList '--check' -WindowStyle Hidden -PassThru
     if (!$check.WaitForExit(30000)) { throw 'The read-only self-test timed out.' }
     if ($check.ExitCode -ne 0) { throw "The self-test failed (exit $($check.ExitCode))." }
+
+    if ($TestLaunch) {
+        & (Join-Path $PSScriptRoot 'test-launch.ps1') -Path $exe.FullName
+    }
 
     $dist = Join-Path $project 'dist'
     if (!(Test-Path -LiteralPath $dist)) { New-Item -ItemType Directory -Path $dist | Out-Null }

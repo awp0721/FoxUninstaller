@@ -311,3 +311,19 @@ fn batch_stops_on_a_real_nonzero_child_exit() {
         DestroyWindow(ui.hwnd);
     }
 }
+
+#[test]
+fn first_paint_during_scan_and_empty_status_are_safe() {
+    let ui = Ui::new().unwrap();
+    assert!(ui.status.borrow().is_empty() && ui.model.borrow().visible.is_empty());
+    for dark in [false, true] {
+        ui.choose_theme(Some(dark));
+        for loading in [true, false] {
+            ui.scanning.set(loading);
+            ui.check_frame().unwrap();
+        }
+    }
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}

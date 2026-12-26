@@ -142,17 +142,19 @@ impl Canvas {
         }
     }
     pub fn text(&self, label: &str, mut r: RECT, font: &Font, color: u32, alignment: u32) {
-        if r.right <= r.left || r.bottom <= r.top {
+        // The empty UTF-16 Vec has a dangling sentinel pointer (0x2). DrawTextW can
+        // inspect the first character even with a zero count, particularly on first paint.
+        if label.is_empty() || r.right <= r.left || r.bottom <= r.top {
             return;
         }
-        let label: Vec<u16> = label.encode_utf16().collect();
+        let label = wide(label);
         unsafe {
             SelectObject(self.dc, font.0);
             SetTextColor(self.dc, theme::tone(color));
             DrawTextW(
                 self.dc,
                 label.as_ptr(),
-                label.len() as i32,
+                (label.len() - 1) as i32,
                 &mut r,
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | alignment,
             );
@@ -190,11 +192,14 @@ impl Canvas {
         }
     }
     pub fn width(&self, label: &str, font: &Font) -> i32 {
+        if label.is_empty() {
+            return 0;
+        }
         let mut size = SIZE::default();
-        let label: Vec<u16> = label.encode_utf16().collect();
+        let label = wide(label);
         unsafe {
             SelectObject(self.dc, font.0);
-            GetTextExtentPoint32W(self.dc, label.as_ptr(), label.len() as i32, &mut size);
+            GetTextExtentPoint32W(self.dc, label.as_ptr(), (label.len() - 1) as i32, &mut size);
         }
         size.cx
     }

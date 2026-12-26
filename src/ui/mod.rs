@@ -922,25 +922,76 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+impl Ui {
+    /// Exercise the very first WM_PAINT drawing path even when the health check has no visible window.
+    fn check_frame(&self) -> Result<(), String> {
+        let bounds = client(self.hwnd);
+        unsafe {
+            let window = GetDC(self.hwnd);
+            if window.is_null() {
+                return Err("无法取得窗口绘图设备".into());
+            }
+            let dc = CreateCompatibleDC(window);
+            let bmp = CreateCompatibleBitmap(window, bounds.right, bounds.bottom);
+            ReleaseDC(self.hwnd, window);
+            if dc.is_null() || bmp.is_null() {
+                if !dc.is_null() {
+                    DeleteDC(dc);
+                }
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                return Err("无法创建自检画布".into());
+            }
+            let old = SelectObject(dc, bmp);
+            let valid = !old.is_null() && old as isize != -1;
+            if valid {
+                send(self.hwnd, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
+                if !self.model.borrow().visible.is_empty() {
+                    send(
+                        self.list,
+                        WM_PRINT,
+                        dc as usize,
+                        (PRF_CLIENT | PRF_ERASEBKGND) as isize,
+                    );
+                }
+                GdiFlush();
+                SelectObject(dc, old);
+            }
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            if !valid {
+                return Err("无法初始化自检画布".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A no-write health check for a single-file build. No user-supplied command can be run.
 pub fn check() -> Result<(), String> {
     let ui = Ui::new()?;
-    let snapshot = registry::enumerate();
-    let result = if snapshot.items.is_empty() && snapshot.skipped > 0 {
-        Err("无法访问卸载记录".to_owned())
-    } else {
-        ui.update_model(|m| m.replace(snapshot.items), false);
-        let count = send(ui.list, LVM_GETITEMCOUNT, 0, 0);
-        if ui.logo.get().is_null()
-            || ui.rows.get() == 0
-            || count as usize != ui.model.borrow().visible.len()
-            || ui.selected().is_some()
-        {
-            Err("窗口资源或软件列表初始化失败".to_owned())
+    let result = (|| {
+        ui.scanning.set(true);
+        ui.check_frame()?;
+        let snapshot = registry::enumerate();
+        ui.scanning.set(false);
+        if snapshot.items.is_empty() && snapshot.skipped > 0 {
+            Err("无法访问卸载记录".to_owned())
         } else {
-            Ok(())
+            ui.update_model(|m| m.replace(snapshot.items), false);
+            let count = send(ui.list, LVM_GETITEMCOUNT, 0, 0);
+            if ui.logo.get().is_null()
+                || ui.rows.get() == 0
+                || count as usize != ui.model.borrow().visible.len()
+                || ui.selected().is_some()
+            {
+                Err("窗口资源或软件列表初始化失败".to_owned())
+            } else {
+                ui.check_frame()
+            }
         }
-    };
+    })();
     unsafe {
         DestroyWindow(ui.hwnd);
     }
