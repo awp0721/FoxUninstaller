@@ -52,13 +52,20 @@ fn examples() -> Vec<Item> {
 }
 
 fn capture(ui: &Ui, tag: &str) {
+    capture_window(
+        ui.hwnd,
+        ui.buttons.iter().copied().chain([ui.edit, ui.list]),
+        tag,
+    )
+}
+pub(super) fn capture_window(hwnd: HWND, controls: impl Iterator<Item = HWND>, tag: &str) {
     if std::env::var_os("FOX_CAPTURE").is_none() {
         return;
     }
-    let bounds = client(ui.hwnd);
+    let bounds = client(hwnd);
     let (w, h) = (bounds.right, bounds.bottom);
     unsafe {
-        let win_dc = GetDC(ui.hwnd);
+        let win_dc = GetDC(hwnd);
         let dc = CreateCompatibleDC(win_dc);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -76,8 +83,8 @@ fn capture(ui: &Ui, tag: &str) {
         let bmp = CreateDIBSection(win_dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
         assert!(!bmp.is_null() && !ptr.is_null());
         let old = SelectObject(dc, bmp);
-        ui.draw_background(dc);
-        for control in ui.buttons.iter().copied().chain([ui.edit, ui.list]) {
+        send(hwnd, WM_PRINTCLIENT, dc as usize, 0);
+        for control in controls {
             if GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
                 continue;
             }
@@ -87,7 +94,7 @@ fn capture(ui: &Ui, tag: &str) {
                 x: rect.left,
                 y: rect.top,
             };
-            ScreenToClient(ui.hwnd, &mut p);
+            ScreenToClient(hwnd, &mut p);
             let saved = SaveDC(dc);
             SetViewportOrgEx(dc, p.x, p.y, null_mut());
             IntersectClipRect(dc, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
@@ -108,7 +115,7 @@ fn capture(ui: &Ui, tag: &str) {
         SelectObject(dc, old);
         DeleteObject(bmp);
         DeleteDC(dc);
-        ReleaseDC(ui.hwnd, win_dc);
+        ReleaseDC(hwnd, win_dc);
         std::fs::create_dir_all("target/previews").unwrap();
         std::fs::write(format!("target/previews/{tag}-{w}x{h}.rgb"), rgb).unwrap();
     }
@@ -119,6 +126,7 @@ fn window_filter_sort_selection_and_resize() {
     let ui = Ui::new().unwrap();
     let list = examples();
     ui.scale_controls(Scale(96));
+    ui.choose_theme(Some(false));
     place(ui.hwnd, rect(0, 0, 1050, 720));
     ui.relayout();
     ui.icons.replace(
@@ -146,6 +154,40 @@ fn window_filter_sort_selection_and_resize() {
     assert!(ui.issue().is_none());
     assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
     capture(&ui, "wide");
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(FORCE)) }, 0);
+    ui.toggle(2);
+    ui.toggle(4);
+    assert_eq!(ui.indices(), [2, 4, 6]);
+    assert_eq!(unsafe { IsWindowEnabled(ui.button(FORCE)) }, 0);
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+    assert!(ui.entry().is_none());
+    ui.handle_command(THEME);
+    assert!(theme::dark());
+    capture(&ui, "dark");
+    let names: HashSet<_> = ui.entries().into_iter().map(|e| e.name).collect();
+    ui.handle_command(FIRST_COL + 2);
+    assert_eq!(
+        ui.entries()
+            .into_iter()
+            .map(|e| e.name)
+            .collect::<HashSet<_>>(),
+        names
+    );
+    ui.handle_command(UNINSTALL);
+    assert!(!ui.confirming.get() && !ui.running.get());
+    assert_eq!(ui.selection_count(), 3);
+    ui.handle_command(SELECT_ALL);
+    assert_eq!(ui.selection_count(), 18);
+    ui.handle_command(SELECT_ALL);
+    assert_eq!(ui.selection_count(), 0);
+    ui.handle_command(FIRST_COL);
+    send(ui.list, WM_LBUTTONDOWN, 0, (18 << 16) | 22);
+    assert_eq!(ui.indices(), [0]);
+    send(ui.list, WM_LBUTTONDOWN, 0, (18 << 16) | 22);
+    assert_eq!(ui.selection_count(), 0);
+    ui.handle_command(THEME);
+    assert!(!theme::dark());
+    ui.select(Some(6));
     // Test-only dialog callback cancels. Selection and focus protections must be restored.
     ui.handle_command(UNINSTALL);
     assert!(!ui.confirming.get() && !ui.running.get());
@@ -215,6 +257,56 @@ fn asynchronous_live_read_only_scan() {
     );
     assert!(ui.entry().is_none());
     drop(m);
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}
+
+fn until(ui: &Ui, condition: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        ui.dispatch();
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "test queue did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+#[test]
+fn batch_round_trip_only_with_our_test_binary() {
+    let ui = Ui::new().unwrap();
+    let (one, first) = cleanup::fake_uninstaller(false);
+    let (two, second) = cleanup::fake_uninstaller(false);
+    let selected = vec![one, two];
+    ui.queue.replace(batch::Queue::new(selected.clone()));
+    ui.running.set(true);
+    ui.next_uninstall();
+    assert!(ui.queue.borrow().can_stop());
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+    // Only the parent removes its own volatile fixtures. The child just exits with code 0.
+    drop(first);
+    until(&ui, || ui.queue.borrow().reports.len() == 1);
+    assert!(!ui.queue.borrow().can_stop());
+    assert_eq!(ui.queue.borrow().removed[0], selected[0]);
+    drop(second);
+    until(&ui, || !ui.running.get() && !ui.scanning.get());
+    assert_eq!(*ui.last_removed.borrow(), selected);
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}
+#[test]
+fn batch_stops_on_a_real_nonzero_child_exit() {
+    let ui = Ui::new().unwrap();
+    let (one, _first) = cleanup::fake_uninstaller(true);
+    let (two, _second) = cleanup::fake_uninstaller(false);
+    ui.queue.replace(batch::Queue::new(vec![one, two.clone()]));
+    ui.running.set(true);
+    ui.next_uninstall();
+    until(&ui, || !ui.running.get() && !ui.scanning.get());
+    assert!(ui.last_removed.borrow().is_empty());
+    assert!(registry::unchanged(&two));
     unsafe {
         DestroyWindow(ui.hwnd);
     }

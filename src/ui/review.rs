@@ -1,0 +1,770 @@
+//! Owned, resizable review window shared by batch, scan results and the recovery center.
+//! Checking a row is separate from focusing it. Enter on the list never confirms a change.
+use super::*;
+const CLASS_NAME: *const u16 = w!("FoxUninstaller.Review.2");
+const ROWS: u32 = 301;
+const INFO: u32 = 302;
+const TOGGLE: u32 = 303;
+const ACCEPT: u32 = 304;
+const PURGE: u32 = 305;
+const CANCEL: u32 = 306;
+const IDS: [u32; 6] = [ROWS, INFO, TOGGLE, ACCEPT, PURGE, CANCEL];
+
+pub struct Row {
+    pub title: String,
+    pub detail: String,
+    enabled: bool,
+    checked: Cell<bool>,
+}
+impl Row {
+    pub fn choice(title: String, detail: String, selected: bool) -> Self {
+        Self {
+            title,
+            detail,
+            enabled: true,
+            checked: Cell::new(selected),
+        }
+    }
+    pub fn info(title: String, detail: String) -> Self {
+        Self {
+            title,
+            detail,
+            enabled: false,
+            checked: Cell::new(false),
+        }
+    }
+}
+pub struct Choice {
+    pub indices: Vec<usize>,
+    pub purge: bool,
+}
+struct Dialog {
+    hwnd: HWND,
+    title: String,
+    hint: String,
+    rows: Vec<Row>,
+    primary: Option<String>,
+    allow_purge: bool,
+    scale: Cell<Scale>,
+    fonts: RefCell<Fonts>,
+    result: Cell<u32>,
+}
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(self.hwnd) != 0 {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+impl Dialog {
+    fn create(
+        ui: &Ui,
+        title: &str,
+        hint: &str,
+        rows: Vec<Row>,
+        primary: Option<&str>,
+        allow_purge: bool,
+    ) -> Result<Box<Self>, String> {
+        let s = ui.scale.get();
+        let hwnd = unsafe {
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                hInstance: module(),
+                lpszClassName: CLASS_NAME,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                hIcon: LoadIconW(module(), 101usize as _),
+                lpfnWndProc: Some(proc),
+                ..Default::default()
+            };
+            if RegisterClassExW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let mut r = RECT::default();
+            GetWindowRect(ui.hwnd, &mut r);
+            let mut m = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work =
+                if GetMonitorInfoW(MonitorFromWindow(ui.hwnd, MONITOR_DEFAULTTONEAREST), &mut m)
+                    != 0
+                {
+                    m.rcWork
+                } else {
+                    r
+                };
+            let w = s.px(770).min((work.right - work.left - s.px(12)).max(360));
+            let h = s.px(588).min((work.bottom - work.top - s.px(12)).max(300));
+            let x = ((r.left + r.right - w) / 2)
+                .min(work.right - w)
+                .max(work.left);
+            let y = ((r.top + r.bottom - h) / 2)
+                .min(work.bottom - h)
+                .max(work.top);
+            CreateWindowExW(
+                WS_EX_DLGMODALFRAME,
+                CLASS_NAME,
+                wide(&format!("{title}  ·  Fox Uninstaller")).as_ptr(),
+                WS_POPUP
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | WS_THICKFRAME
+                    | WS_MAXIMIZEBOX
+                    | WS_CLIPCHILDREN,
+                x,
+                y,
+                w,
+                h,
+                ui.hwnd,
+                null_mut(),
+                module(),
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let dialog = Box::new(Self {
+            hwnd,
+            title: title.into(),
+            hint: hint.into(),
+            rows,
+            primary: primary.map(str::to_owned),
+            allow_purge,
+            scale: Cell::new(s),
+            fonts: RefCell::new(Fonts::new(s)),
+            result: Cell::new(0),
+        });
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*dialog as *const Self) as isize);
+        }
+        theme::title(hwnd);
+        for id in IDS {
+            let (class, flags, label) = match id {
+                ROWS => (
+                    WC_LISTBOXW,
+                    WS_VSCROLL
+                        | (LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS | LBS_NOTIFY | LBS_OWNERDRAWFIXED)
+                            as u32,
+                    "",
+                ),
+                INFO => (
+                    WC_EDITW,
+                    WS_VSCROLL | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+                    "",
+                ),
+                TOGGLE => (WC_BUTTONW, BS_OWNERDRAW as u32, "全选"),
+                ACCEPT => (WC_BUTTONW, BS_OWNERDRAW as u32, primary.unwrap_or("确定")),
+                PURGE => (WC_BUTTONW, BS_OWNERDRAW as u32, "永久清理"),
+                _ => (
+                    WC_BUTTONW,
+                    BS_OWNERDRAW as u32,
+                    if primary.is_some() {
+                        "取消"
+                    } else {
+                        "关闭"
+                    },
+                ),
+            };
+            let control = unsafe {
+                CreateWindowExW(
+                    0,
+                    class,
+                    wide(label).as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | flags,
+                    0,
+                    0,
+                    1,
+                    1,
+                    hwnd,
+                    id as usize as HMENU,
+                    module(),
+                    null(),
+                )
+            };
+            if control.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            if matches!(id, ROWS | INFO) {
+                theme::controls(control)
+            }
+        }
+        show(dialog.get(PURGE), allow_purge);
+        show(dialog.get(ACCEPT), primary.is_some());
+        show(dialog.get(TOGGLE), primary.is_some());
+        let list = dialog.get(ROWS);
+        unsafe {
+            SetWindowSubclass(list, Some(list_proc), ROWS as usize, 0);
+        }
+        dialog.rescale(s);
+        for row in &dialog.rows {
+            if send(
+                list,
+                LB_ADDSTRING,
+                0,
+                wide(&format!("{}  {}", row.title, row.detail)).as_ptr() as isize,
+            ) < 0
+            {
+                return Err("无法显示完整清单，操作已取消。".into());
+            }
+        }
+        send(list, LB_SETCURSEL, 0, 0);
+        dialog.update_detail();
+        dialog.update_buttons();
+        Ok(dialog)
+    }
+    fn get(&self, id: u32) -> HWND {
+        unsafe { GetDlgItem(self.hwnd, id as i32) }
+    }
+    fn rescale(&self, s: Scale) {
+        self.scale.set(s);
+        let f = Fonts::new(s);
+        send(self.get(ROWS), WM_SETFONT, f.body.handle() as usize, 0);
+        send(self.get(INFO), WM_SETFONT, f.regular.handle() as usize, 0);
+        send(self.get(ROWS), LB_SETITEMHEIGHT, 0, s.px(57) as isize);
+        self.fonts.replace(f);
+        self.layout();
+    }
+    fn layout(&self) {
+        let s = self.scale.get();
+        let p = |n| s.px(n);
+        let r = client(self.hwnd);
+        let w = r.right;
+        let h = r.bottom;
+        let x = w - p(22);
+        let y = h - p(54);
+        let info_h = if h < p(460) { p(42) } else { p(61) };
+        let info_y = y - p(24) - info_h;
+        place(
+            self.get(ROWS),
+            rect(p(22), p(96), w - p(44), info_y - p(116)),
+        );
+        place(self.get(INFO), rect(p(30), info_y, w - p(60), info_h));
+        place(self.get(TOGGLE), rect(p(17), y, p(181), p(35)));
+        place(self.get(CANCEL), rect(x - p(85), y, p(85), p(35)));
+        place(self.get(ACCEPT), rect(x - p(221), y, p(126), p(35)));
+        place(self.get(PURGE), rect(x - p(333), y, p(102), p(35)));
+        invalidate(self.hwnd);
+    }
+    fn selected(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (r.enabled && r.checked.get()).then_some(i))
+            .collect()
+    }
+    fn toggle(&self, index: usize) {
+        if let Some(row) = self.rows.get(index)
+            && row.enabled
+            && self.primary.is_some()
+        {
+            row.checked.set(!row.checked.get());
+            self.update_buttons()
+        }
+    }
+    fn update_detail(&self) {
+        let i = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
+        if let Some(row) = self.rows.get(i) {
+            let value = row.detail.replace("\r\n", "\n").replace('\n', "\r\n");
+            unsafe {
+                SetWindowTextW(self.get(INFO), wide(&value).as_ptr());
+            }
+        }
+    }
+    fn update_buttons(&self) {
+        let n = self.selected().len();
+        for id in [ACCEPT, PURGE] {
+            unsafe {
+                EnableWindow(self.get(id), (n > 0) as i32);
+            }
+            invalidate(self.get(id));
+        }
+        invalidate(self.get(ROWS));
+        invalidate(self.get(TOGGLE));
+    }
+    fn command(&self, id: u32) {
+        match id {
+            CANCEL => self.result.set(CANCEL),
+            ACCEPT | PURGE
+                if self.primary.is_some()
+                    && (id != PURGE || self.allow_purge)
+                    && !self.selected().is_empty() =>
+            {
+                self.result.set(id)
+            }
+            TOGGLE if self.primary.is_some() => {
+                let value = self.rows.iter().any(|r| r.enabled && !r.checked.get());
+                for row in &self.rows {
+                    row.checked.set(row.enabled && value)
+                }
+                self.update_buttons();
+            }
+            _ => {}
+        }
+    }
+    fn background(&self, dc: HDC) {
+        let c = Canvas::new(dc);
+        let s = self.scale.get();
+        let p = |n| s.px(n);
+        let f = self.fonts.borrow();
+        let r = client(self.hwnd);
+        let w = r.right;
+        c.fill(r, WHITE);
+        c.text(
+            &self.title,
+            rect(p(22), p(13), w - p(44), p(32)),
+            &f.heading,
+            TEXT,
+            DT_LEFT,
+        );
+        let mut hint = rect(p(23), p(49), w - p(46), p(42));
+        let wide_hint = wide(&self.hint);
+        unsafe {
+            SelectObject(dc, f.regular.handle());
+            SetTextColor(dc, theme::tone(SOFT));
+            DrawTextW(
+                dc,
+                wide_hint.as_ptr(),
+                -1,
+                &mut hint,
+                DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+            );
+        }
+        let h = if r.bottom < p(460) { p(42) } else { p(61) };
+        let y = r.bottom - p(78) - h;
+        c.round(rect(p(21), p(95), w - p(42), y - p(114)), p(6), WHITE, LINE);
+        c.round(
+            rect(p(21), y - p(8), w - p(42), h + p(16)),
+            p(12),
+            PALE,
+            LINE,
+        );
+        if self.primary.is_none() {
+            c.text(
+                &format!("共 {} 项  ·  选择一行查看完整信息", self.rows.len()),
+                rect(p(23), r.bottom - p(54), w - p(145), p(35)),
+                &f.small,
+                MUTED,
+                DT_LEFT,
+            );
+        }
+    }
+    fn draw(&self, d: &DRAWITEMSTRUCT) {
+        let s = self.scale.get();
+        let p = |n| s.px(n);
+        let f = self.fonts.borrow();
+        let c = Canvas::new(d.hDC);
+        let r = d.rcItem;
+        if d.CtlID == ROWS {
+            let Some(row) = self.rows.get(d.itemID as usize) else {
+                return;
+            };
+            let highlight = d.itemState & ODS_SELECTED != 0;
+            c.fill(r, if highlight { WARM } else { WHITE });
+            let x = if self.primary.is_none() { p(13) } else { p(43) };
+            if self.primary.is_some() {
+                c.checkbox(
+                    rect(0, r.top, p(43), r.bottom - r.top),
+                    s,
+                    &f,
+                    row.checked.get(),
+                    false,
+                    row.enabled,
+                )
+            }
+            let fg = if !row.enabled && self.primary.is_some() {
+                MUTED
+            } else {
+                TEXT
+            };
+            c.text(
+                &row.title,
+                rect(x, r.top + p(5), r.right - x - p(12), p(24)),
+                &f.bold,
+                fg,
+                DT_LEFT,
+            );
+            c.text(
+                &row.detail.replace(['\n', '\r'], "  "),
+                rect(x, r.top + p(28), r.right - x - p(12), p(22)),
+                &f.small,
+                SOFT,
+                DT_LEFT,
+            );
+            c.fill(rect(x, r.bottom - 1, r.right - x - p(10), 1), LINE);
+            return;
+        }
+        c.fill(r, WHITE);
+        let enabled = d.itemState & ODS_DISABLED == 0;
+        let down = d.itemState & ODS_SELECTED != 0;
+        let selected = self.selected().len();
+        if d.CtlID == TOGGLE {
+            let total = self.rows.iter().filter(|r| r.enabled).count();
+            c.checkbox(
+                rect(0, 0, p(28), r.bottom),
+                s,
+                &f,
+                selected > 0 && selected == total,
+                selected > 0 && selected < total,
+                total > 0,
+            );
+            c.text(
+                &format!("全选   ·   已选 {selected} / {total}"),
+                rect(p(32), 0, r.right - p(32), r.bottom),
+                &f.regular,
+                SOFT,
+                DT_LEFT,
+            );
+        } else {
+            let (label, bg, fg, outline) = match d.CtlID {
+                ACCEPT => {
+                    let bg = if !enabled {
+                        rgb(0xfcede6)
+                    } else if down {
+                        rgb(0xae3204)
+                    } else {
+                        ACCENT
+                    };
+                    (
+                        self.primary.as_deref().unwrap_or_default(),
+                        bg,
+                        if enabled { WHITE } else { rgb(0xaa6448) },
+                        bg,
+                    )
+                }
+                PURGE => (
+                    "永久清理",
+                    if down { WARM } else { WHITE },
+                    if enabled { rgb(0xb33b2c) } else { FAINT },
+                    LINE,
+                ),
+                _ => (
+                    if self.primary.is_some() {
+                        "取消"
+                    } else {
+                        "关闭"
+                    },
+                    if down { PALE } else { WHITE },
+                    TEXT,
+                    rgb(0xd6dae1),
+                ),
+            };
+            c.round(r, p(12), bg, outline);
+            c.text(label, r, &f.regular, fg, DT_CENTER);
+        }
+        if d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0 {
+            c.focus(inset(r, p(4), p(4)))
+        }
+    }
+    fn key(&self, m: &MSG) -> bool {
+        if m.message != WM_KEYDOWN {
+            return false;
+        }
+        let focus = unsafe { GetFocus() };
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        match m.wParam as u16 {
+            VK_ESCAPE => self.command(CANCEL),
+            VK_SPACE if focus == self.get(ROWS) => {
+                self.toggle(send(focus, LB_GETCURSEL, 0, 0) as usize)
+            }
+            VK_A if ctrl && focus == self.get(INFO) => {
+                send(focus, EM_SETSEL, 0, -1);
+            }
+            VK_TAB => unsafe {
+                let next =
+                    GetNextDlgTabItem(self.hwnd, focus, (GetKeyState(VK_SHIFT as i32) < 0) as i32);
+                if !next.is_null() {
+                    SetFocus(next);
+                }
+            },
+            VK_RETURN
+                if [TOGGLE, ACCEPT, PURGE, CANCEL]
+                    .iter()
+                    .any(|i| focus == self.get(*i)) =>
+            {
+                send(focus, BM_CLICK, 0, 0);
+            }
+            _ => return false,
+        }
+        true
+    }
+    fn run(&self, owner: HWND) -> Option<Choice> {
+        unsafe {
+            let previous = GetFocus();
+            EnableWindow(owner, 0);
+            #[cfg(not(test))]
+            {
+                ShowWindow(self.hwnd, SW_SHOWNORMAL);
+                SetFocus(self.get(ROWS));
+            }
+            #[cfg(test)]
+            {
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            }
+            let mut m = MSG::default();
+            while self.result.get() == 0 {
+                match GetMessageW(&mut m, null_mut(), 0, 0) {
+                    -1 => break,
+                    0 => {
+                        PostQuitMessage(m.wParam as i32);
+                        break;
+                    }
+                    _ if !self.key(&m) => {
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                    _ => {}
+                }
+            }
+            EnableWindow(owner, 1);
+            SetActiveWindow(owner);
+            if !previous.is_null() && IsWindow(previous) != 0 {
+                SetFocus(previous);
+            }
+        }
+        match self.result.get() {
+            ACCEPT | PURGE => Some(Choice {
+                indices: self.selected(),
+                purge: self.result.get() == PURGE,
+            }),
+            _ => None,
+        }
+    }
+}
+
+unsafe extern "system" fn list_proc(
+    h: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            let ptr = GetWindowLongPtrW(GetParent(h), GWLP_USERDATA) as *const Dialog;
+            if !ptr.is_null() {
+                let dialog = &*ptr;
+                let gutter = (lp as i16 as i32) < dialog.scale.get().px(43);
+                if dialog.primary.is_some() && (gutter || msg == WM_LBUTTONDBLCLK) {
+                    let hit = send(h, LB_ITEMFROMPOINT, 0, lp);
+                    if (hit >> 16) == 0 && (!gutter || msg == WM_LBUTTONDOWN) {
+                        let index = (hit & 65535) as usize;
+                        SetFocus(h);
+                        send(h, LB_SETCURSEL, index, 0);
+                        dialog.update_detail();
+                        dialog.toggle(index);
+                    }
+                    return 0;
+                }
+            }
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Dialog;
+        if ptr.is_null() {
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        let d = &*ptr;
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                d.background(dc);
+                EndPaint(h, &ps);
+                0
+            }
+            WM_PRINTCLIENT => {
+                d.background(wp as HDC);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => theme::field(wp as HDC, PALE),
+            WM_CTLCOLORLISTBOX => theme::field(wp as HDC, WHITE),
+            WM_DRAWITEM if lp != 0 => {
+                d.draw(&*(lp as *const DRAWITEMSTRUCT));
+                1
+            }
+            WM_MEASUREITEM if lp != 0 => {
+                (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = d.scale.get().px(57) as u32;
+                1
+            }
+            WM_COMMAND => {
+                let id = (wp & 65535) as u32;
+                let code = (wp >> 16) as u32;
+                if id == ROWS && code == LBN_SELCHANGE {
+                    d.update_detail()
+                } else if code == BN_CLICKED {
+                    d.command(id)
+                }
+                0
+            }
+            WM_GETMINMAXINFO => {
+                let s = d.scale.get();
+                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                    x: s.px(584),
+                    y: s.px(406),
+                };
+                0
+            }
+            WM_DPICHANGED => {
+                d.rescale(Scale((wp & 65535) as u32));
+                place(h, *(lp as *const RECT));
+                0
+            }
+            WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
+                d.layout();
+                0
+            }
+            WM_CLOSE | WM_DESTROY => {
+                d.command(CANCEL);
+                0
+            }
+            _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+}
+
+impl Ui {
+    pub(super) fn review(
+        &self,
+        title: &str,
+        hint: &str,
+        rows: Vec<Row>,
+        primary: Option<&str>,
+        purge: bool,
+    ) -> Option<Choice> {
+        if rows.is_empty() || self.confirming.replace(true) {
+            return None;
+        }
+        self.actions();
+        let result = match Dialog::create(self, title, hint, rows, primary, purge) {
+            Ok(d) => d.run(self.hwnd),
+            Err(e) => {
+                native::notice(self.hwnd, "无法显示完整清单", &e, true);
+                None
+            }
+        };
+        self.confirming.set(false);
+        self.actions();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::tests::capture_window;
+    #[test]
+    fn review_boxes_are_explicit_and_keyboard_cannot_confirm_by_accident() {
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        ui.choose_theme(Some(true));
+        let rows = vec![
+            Row::choice(
+                "安装目录   ·   Fox Notes".into(),
+                r"C:\Program Files\Fox Notes".into(),
+                false,
+            ),
+            Row::choice(
+                "关联目录   ·   Fox Notes".into(),
+                r"C:\Users\Example\AppData\Roaming\Fox Notes".into(),
+                false,
+            ),
+            Row::choice(
+                "软件设置   ·   Fox Notes".into(),
+                r"HKCU\Software\Fox Tools\Fox Notes  [64 位]".into(),
+                false,
+            ),
+            Row::choice(
+                "卸载登记   ·   Fox Notes".into(),
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Fox Notes  [64 位]"
+                    .into(),
+                false,
+            ),
+        ];
+        let d = Dialog::create(
+            &ui,
+            "强制卸载   ·   4 项",
+            "不运行原卸载器。请先退出软件，勾选专属目录或卸载登记。仅隔离登记不会移除程序文件。",
+            rows,
+            Some("继续强制卸载"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(unsafe { IsWindowEnabled(d.get(ACCEPT)) }, 0);
+        d.command(ACCEPT);
+        assert_eq!(d.result.get(), 0);
+        assert_eq!(send(d.get(ROWS), LB_GETCOUNT, 0, 0), 4);
+        assert_eq!(send(d.get(ROWS), LB_GETITEMHEIGHT, 0, 0), 57);
+        capture_window(d.hwnd, IDS.into_iter().map(|id| d.get(id)), "review");
+        send(d.get(ROWS), WM_LBUTTONDOWN, 0, (20 << 16) | 22);
+        assert_eq!(d.selected(), [0]);
+        d.command(PURGE);
+        assert_eq!(d.result.get(), 0);
+        d.command(TOGGLE);
+        assert_eq!(d.selected().len(), 4);
+        d.command(TOGGLE);
+        assert!(d.selected().is_empty());
+        assert!(d.run(ui.hwnd).is_none());
+        drop(d);
+        ui.choose_theme(Some(false));
+        let rows = vec![
+            Row::choice(
+                "文件夹   ·   Fox Notes   ·   2026-03-18 14:32:10".into(),
+                r"C:\Program Files\Fox Notes".into(),
+                false,
+            ),
+            Row::choice(
+                "注册表   ·   Fox Notes   ·   2026-03-18 14:32:10".into(),
+                r"HKCU\Software\Fox Tools\Fox Notes  [64 位]".into(),
+                false,
+            ),
+            Row::choice(
+                "卸载登记   ·   Fox Notes   ·   2026-03-18 14:32:10".into(),
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Fox Notes  [64 位]"
+                    .into(),
+                false,
+            ),
+        ];
+        let d = Dialog::create(
+            &ui,
+            "恢复中心",
+            "隔离项仍占用原磁盘空间。恢复不会覆盖同名文件。永久清理后无法撤销。",
+            rows,
+            Some("恢复所选"),
+            true,
+        )
+        .unwrap();
+        d.command(PURGE);
+        assert_eq!(d.result.get(), 0);
+        d.toggle(0);
+        assert_eq!(d.selected(), [0]);
+        capture_window(d.hwnd, IDS.into_iter().map(|id| d.get(id)), "recovery");
+        d.command(PURGE);
+        assert_eq!(d.result.get(), PURGE);
+        drop(d);
+        let rows = vec![
+            Row::choice("已确认".into(), "fixture".into(), true),
+            Row::info("只读".into(), "例外".into()),
+        ];
+        let d = Dialog::create(&ui, "确认批量卸载", "测试", rows, Some("开始卸载"), false).unwrap();
+        d.toggle(1);
+        assert_eq!(d.selected(), [0]);
+        d.command(TOGGLE);
+        assert!(d.selected().is_empty());
+        d.command(TOGGLE);
+        assert_eq!(d.selected(), [0]);
+        drop(d);
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+}

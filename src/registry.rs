@@ -10,7 +10,7 @@ use windows_sys::Win32::{
     System::{Environment::ExpandEnvironmentStringsW, Registry::*},
 };
 
-const ROOT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+pub(crate) const ROOT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 struct Key(HKEY);
 impl Drop for Key {
     fn drop(&mut self) {
@@ -123,6 +123,7 @@ impl Key {
         }
         let release = self.text("ReleaseType").to_lowercase();
         let component = self.number("SystemComponent") == Some(1)
+            || self.number("NoRemove") == Some(1)
             || !self.text("ParentKeyName").is_empty()
             || matches!(
                 release.as_str(),
@@ -147,7 +148,7 @@ impl Key {
     }
 }
 
-fn hive(user: bool) -> HKEY {
+pub(crate) fn hive(user: bool) -> HKEY {
     if user {
         HKEY_CURRENT_USER
     } else {
@@ -168,6 +169,17 @@ pub fn unchanged(entry: &Entry) -> bool {
     key.read(source.clone()).as_ref() == Some(entry)
 }
 
+/// Only a definite "not found" permits automatic post-uninstall cleanup.
+pub fn absent(source: &Source) -> bool {
+    matches!(
+        Key::open(
+            hive(source.user),
+            &format!(r"{ROOT}\{}", source.key),
+            source.view
+        ),
+        Err(ERROR_FILE_NOT_FOUND | windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND)
+    )
+}
 pub struct Snapshot {
     pub items: Vec<Item>,
     pub skipped: usize,
@@ -215,6 +227,9 @@ pub fn enumerate() -> Snapshot {
                     scan.skipped += 1;
                     continue;
                 };
+                if crate::cleanup::is_isolated(&key) {
+                    continue;
+                }
                 let Ok(sub) = Key::open(root.0, &key, view) else {
                     scan.skipped += 1;
                     continue;

@@ -1,7 +1,9 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(non_snake_case)]
 
+mod batch;
 mod catalog;
+mod cleanup;
 mod command;
 mod native;
 mod registry;

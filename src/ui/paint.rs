@@ -85,6 +85,7 @@ impl Drop for Font {
 }
 pub struct Fonts {
     pub title: Font,
+    pub heading: Font,
     pub body: Font,
     pub small: Font,
     pub bold: Font,
@@ -100,6 +101,7 @@ impl Fonts {
         let glyph = |h| Font::create(s, "Segoe MDL2 Assets", h, FW_NORMAL);
         Self {
             title: Font::create(s, "Segoe UI", 21, FW_SEMIBOLD),
+            heading: make(18, FW_SEMIBOLD),
             body: make(14, FW_NORMAL),
             small: make(12, FW_NORMAL),
             bold: make(14, FW_SEMIBOLD),
@@ -128,14 +130,14 @@ impl Canvas {
     }
     pub fn fill(&self, r: RECT, color: u32) {
         unsafe {
-            SetDCBrushColor(self.dc, color);
+            SetDCBrushColor(self.dc, theme::tone(color));
             FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
         }
     }
     pub fn round(&self, r: RECT, diam: i32, bg: u32, border: u32) {
         unsafe {
-            SetDCBrushColor(self.dc, bg);
-            SetDCPenColor(self.dc, border);
+            SetDCBrushColor(self.dc, theme::tone(bg));
+            SetDCPenColor(self.dc, theme::tone(border));
             RoundRect(self.dc, r.left, r.top, r.right, r.bottom, diam, diam);
         }
     }
@@ -146,7 +148,7 @@ impl Canvas {
         let label: Vec<u16> = label.encode_utf16().collect();
         unsafe {
             SelectObject(self.dc, font.0);
-            SetTextColor(self.dc, color);
+            SetTextColor(self.dc, theme::tone(color));
             DrawTextW(
                 self.dc,
                 label.as_ptr(),
@@ -154,6 +156,37 @@ impl Canvas {
                 &mut r,
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | alignment,
             );
+        }
+    }
+    pub fn checkbox(
+        &self,
+        area: RECT,
+        s: Scale,
+        f: &Fonts,
+        on: bool,
+        partial: bool,
+        enabled: bool,
+    ) {
+        let side = s.px(16);
+        let r = rect(
+            (area.left + area.right - side) / 2,
+            (area.top + area.bottom - side) / 2,
+            side,
+            side,
+        );
+        let color = if !enabled {
+            LINE
+        } else if on || partial {
+            ACCENT
+        } else {
+            rgb(0xbfc5cf)
+        };
+        let fill = if on || partial { color } else { WHITE };
+        self.round(r, s.px(7), fill, color);
+        if partial {
+            self.fill(inset(r, s.px(4), s.px(7)), WHITE);
+        } else if on {
+            self.text("\u{e73e}", r, &f.mini, WHITE, DT_CENTER)
         }
     }
     pub fn width(&self, label: &str, font: &Font) -> i32 {
@@ -199,12 +232,22 @@ impl Layout {
         let px = |n| s.px(n);
         let mut b = [RECT::default(); BUTTONS.len()];
         let x = w - px(20);
-        let search_right = x - px(132);
+        let compact = w < px(880);
+        let search_right = x - px(if compact { 172 } else { 284 });
         let search_width = (w * 37 / 100)
             .clamp(px(242), px(400))
-            .min(search_right - px(264));
+            .min(search_right - px(242));
         let search = rect(search_right - search_width, px(17), search_width, px(38));
-        b[0] = rect(x - px(120), px(17), px(76), px(38)); // Refresh
+        b[0] = rect(
+            x - px(if compact { 160 } else { 272 }),
+            px(17),
+            px(76),
+            px(38),
+        );
+        b[17] = rect(x - px(79), px(17), px(36), px(38));
+        if !compact {
+            b[16] = rect(x - px(191), px(17), px(106), px(38));
+        }
         b[1] = rect(x - px(36), px(17), px(36), px(38)); // Menu
         b[2] = rect(
             search.right - px(32),
@@ -215,9 +258,15 @@ impl Layout {
         b[3] = rect(px(14), px(78), px(92), px(50));
         b[4] = rect(px(112), px(78), px(88), px(50));
         b[5] = rect(px(206), px(78), px(88), px(50));
-        b[6] = rect(x - px(210), px(83), px(110), px(34));
-        b[7] = rect(x - px(90), px(83), px(90), px(34));
-        b[13] = rect(x - px(299), px(83), px(79), px(34));
+        b[7] = rect(x - px(122), px(83), px(122), px(34));
+        b[15] = rect(x - px(234), px(83), px(104), px(34));
+        b[14] = rect(x - px(346), px(83), px(104), px(34));
+        if w >= px(776) {
+            b[13] = rect(x - px(431), px(83), px(77), px(34));
+        }
+        if !compact {
+            b[6] = rect(x - px(543), px(83), px(104), px(34));
+        }
         let status = rect(0, h - px(37), w, px(37));
         let list = rect(0, px(165), w, (status.top - px(165)).max(1));
         let last = w - px(17);
@@ -241,6 +290,8 @@ impl Layout {
                 list.top - px(129),
             );
         }
+        b[18] = rect(0, px(129), px(46), list.top - px(129));
+        b[8].left = px(46);
         Self {
             search,
             list,
@@ -354,7 +405,13 @@ impl Ui {
         }
         c.fill(l.status, PALE);
         c.fill(rect(0, l.status.top, w, 1), LINE);
-        let stats = if model.known_sizes > 0 {
+        let selected = self.selection_count();
+        let stats = if selected > 1 {
+            format!(
+                "已选 {selected} 个应用     ·     列表共 {} 个应用",
+                model.visible.len()
+            )
+        } else if model.known_sizes > 0 {
             format!(
                 "{} 个应用     ·     已知大小 {}  ({} 项)",
                 model.visible.len(),
@@ -376,9 +433,9 @@ impl Ui {
         let message = if self.scanning.get() {
             "正在刷新…"
         } else if self.running.get() {
-            "正在等待卸载程序退出…"
+            note.as_str()
         } else if self.issue().is_some() {
-            "此项只读，点击「详情」查看原因"
+            "无法常规卸载，查看详情了解原因"
         } else {
             note.as_str()
         };
@@ -413,11 +470,18 @@ impl Ui {
         };
         c.fill(r, WHITE);
         match id {
-            REFRESH | DETAILS | FOLDER | UNINSTALL => {
+            REFRESH | DETAILS | FOLDER | UNINSTALL | SCAN | FORCE | RECOVER => {
                 let (icon, title) = match id {
                     DETAILS => ("\u{e946}", "详情"),
                     REFRESH => ("\u{e72c}", "刷新"),
                     FOLDER => ("\u{e8b7}", "打开目录"),
+                    SCAN => ("\u{e721}", "扫描残留"),
+                    FORCE => ("\u{e7ba}", "强制卸载"),
+                    RECOVER => ("\u{e777}", "恢复中心"),
+                    _ if self.running.get() && self.queue.borrow().can_stop() => {
+                        ("\u{e71a}", "停止队列")
+                    }
+                    _ if self.selection_count() > 1 => ("\u{e74d}", "批量卸载"),
                     _ => ("\u{e74d}", "卸载"),
                 };
                 let (bg, stroke, ink) = if id == UNINSTALL {
@@ -431,14 +495,18 @@ impl Ui {
                         ACCENT
                     };
                     (color, color, if active { WHITE } else { rgb(0xaa6448) })
-                } else if id == REFRESH {
+                } else if matches!(id, REFRESH | RECOVER) {
                     let color = if hover { rgb(0xf0f2f5) } else { WHITE };
                     (color, color, fg)
                 } else {
                     (
                         if hover { PALE } else { WHITE },
                         if active { rgb(0xd6dae1) } else { LINE },
-                        fg,
+                        if id == FORCE && active {
+                            rgb(0xb33b2c)
+                        } else {
+                            fg
+                        },
                     )
                 };
                 c.round(r, px(13), bg, stroke);
@@ -454,14 +522,19 @@ impl Ui {
                     DT_LEFT,
                 );
             }
-            MENU | CLEAR => {
+            MENU | CLEAR | THEME => {
                 if hover {
                     c.round(inset(r, 1, 1), px(10), PALE, PALE);
                 }
                 c.text(
-                    if id == MENU { "\u{e712}" } else { "\u{e711}" },
+                    match id {
+                        MENU => "\u{e712}",
+                        THEME if theme::dark() => "\u{e706}",
+                        THEME => "\u{e708}",
+                        _ => "\u{e711}",
+                    },
                     r,
-                    if id == MENU { &f.symbol } else { &f.mini },
+                    if id != CLEAR { &f.symbol } else { &f.mini },
                     fg,
                     DT_CENTER,
                 );
@@ -495,6 +568,20 @@ impl Ui {
                     );
                 }
             }
+            SELECT_ALL => {
+                let selected = self.selection_count();
+                let total = self.model.borrow().visible.len();
+                c.fill(r, if hover { rgb(0xeef0f4) } else { PALE });
+                c.fill(rect(0, h - 1, w, 1), LINE);
+                c.checkbox(
+                    r,
+                    s,
+                    f,
+                    selected > 0 && selected == total,
+                    selected > 0 && selected < total,
+                    total > 0,
+                );
+            }
             FIRST_COL..=LAST_COL => {
                 let i = (id - FIRST_COL) as usize;
                 let m = self.model.borrow();
@@ -508,7 +595,7 @@ impl Ui {
                 let x = if right {
                     w - px(21) - tw
                 } else if i == 0 {
-                    px(24)
+                    px(3)
                 } else {
                     px(12)
                 };
@@ -590,8 +677,9 @@ impl Ui {
                 ACCENT,
             );
         }
+        c.checkbox(rect(0, r.top, px(46), h), s, f, selected, false, true);
         let side = px(24);
-        let x = px(22);
+        let x = px(49);
         let y = r.top + (h - side) / 2;
         if let Some(icon) = self.icons.borrow().get(item_id).and_then(Option::as_ref) {
             c.icon(icon.handle(), x, y, side);
@@ -617,7 +705,7 @@ impl Ui {
         }
         for (i, col) in COLUMNS.iter().enumerate() {
             let left = if i == 0 {
-                px(58)
+                px(84)
             } else {
                 l.columns[i] + px(12)
             };

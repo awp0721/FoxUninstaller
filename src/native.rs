@@ -77,6 +77,8 @@ pub fn notice(parent: HWND, title: &str, body: &str, error: bool) {
         pszMainInstruction: heading.as_ptr(),
         pszContent: info.as_ptr(),
         cxWidth: 300,
+        #[cfg(test)]
+        pfCallback: Some(tests::close_notice),
         ..Default::default()
     };
     if error {
@@ -155,6 +157,38 @@ pub fn confirm(parent: HWND, entry: &Entry, plan: &Plan) -> bool {
     #[cfg(test)]
     assert!(status >= 0, "TaskDialogIndirect failed: {status:#x}");
     status >= 0 && result == UNINSTALL
+}
+
+/// An irreversible action must use a specifically labelled button. Enter defaults to Cancel.
+pub fn approve(parent: HWND, title: &str, description: &str, action: &str) -> bool {
+    const ACCEPT: i32 = 1051;
+    let heading = wide(title);
+    let content = wide(description);
+    let label = wide(action);
+    let button = TASKDIALOG_BUTTON {
+        nButtonID: ACCEPT,
+        pszButtonText: label.as_ptr(),
+    };
+    let mut cfg = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: parent,
+        dwFlags: TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION,
+        dwCommonButtons: TDCBF_CANCEL_BUTTON,
+        pszWindowTitle: windows_sys::core::w!("Fox Uninstaller"),
+        pszMainInstruction: heading.as_ptr(),
+        pszContent: content.as_ptr(),
+        cButtons: 1,
+        pButtons: &button,
+        nDefaultButton: IDCANCEL,
+        cxWidth: 310,
+        #[cfg(test)]
+        pfCallback: Some(tests::cancel_test_prompt),
+        ..Default::default()
+    };
+    cfg.Anonymous1.pszMainIcon = TD_WARNING_ICON;
+    let mut clicked = IDCANCEL;
+    let status = unsafe { TaskDialogIndirect(&cfg, &mut clicked, null_mut(), null_mut()) };
+    status >= 0 && clicked == ACCEPT
 }
 
 pub fn open_dir(parent: HWND, dir: &Path) -> Result<(), String> {
@@ -241,6 +275,21 @@ mod tests {
     use super::*;
     use crate::catalog::fixture;
 
+    pub(super) unsafe extern "system" fn close_notice(
+        hwnd: HWND,
+        msg: u32,
+        _: usize,
+        _: isize,
+        _: isize,
+    ) -> i32 {
+        if msg == TDN_CREATED as u32 {
+            unsafe {
+                PostMessageW(hwnd, TDM_CLICK_BUTTON as u32, IDOK as usize, 0);
+            }
+        }
+        0
+    }
+
     // In test builds only, ask the dialog we created to cancel itself. Never accept an action.
     pub(super) unsafe extern "system" fn cancel_test_prompt(
         hwnd: HWND,
@@ -266,6 +315,7 @@ mod tests {
         );
         let p = command::plan(&entry).unwrap();
         assert!(!confirm(null_mut(), &entry, &p));
+        assert!(!approve(null_mut(), "测试清理", "自动取消测试", "确认隔离"));
     }
 
     #[test]

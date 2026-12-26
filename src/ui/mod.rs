@@ -1,16 +1,20 @@
 //! All window and list state belongs to the UI thread. Workers only post data to a channel.
 mod actions;
 mod paint;
+mod review;
 #[cfg(test)]
 mod tests;
+mod theme;
 
 use crate::{
+    batch,
     catalog::{self, COLUMNS, Catalog, Entry, LABELS, Scope, Source},
-    command, native, registry, wide,
+    cleanup, command, native, registry, wide,
 };
 use paint::*;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     mem::size_of,
     ptr::{null, null_mut},
     rc::Rc,
@@ -51,11 +55,19 @@ const SYSTEM: u32 = 112;
 const ABOUT: u32 = 113;
 const SETTINGS: u32 = 114;
 const LICENSES: u32 = 115;
+const SCAN: u32 = 116;
+const FORCE: u32 = 117;
+const RECOVER: u32 = 118;
+const THEME: u32 = 119;
+const FOLLOW: u32 = 125;
+const RESCAN: u32 = 126;
+const SELECT_ALL: u32 = 127;
 const FIRST_COL: u32 = 120;
 const LAST_COL: u32 = 124;
 const DATA_READY: u32 = WM_APP + 1;
-const BUTTONS: [u32; 14] = [
+const BUTTONS: [u32; 19] = [
     REFRESH, MENU, CLEAR, ALL, USER, MACHINE, FOLDER, UNINSTALL, 120, 121, 122, 123, 124, DETAILS,
+    SCAN, FORCE, RECOVER, THEME, SELECT_ALL,
 ];
 const CLASS: *const u16 = w!("FoxUninstaller.Window.1");
 
@@ -73,6 +85,11 @@ fn button_label(id: u32) -> &'static str {
         CLEAR => "清空搜索",
         ALL | USER | MACHINE => scope_label(id).1,
         DETAILS => "详情",
+        SCAN => "扫描残留",
+        FORCE => "强制卸载",
+        RECOVER => "恢复中心",
+        THEME => "切换主题",
+        SELECT_ALL => "全选或取消全选",
         FOLDER => "打开目录",
         UNINSTALL => "卸载",
         FIRST_COL..=LAST_COL => LABELS[(id - FIRST_COL) as usize],
@@ -83,7 +100,10 @@ fn button_label(id: u32) -> &'static str {
 enum Event {
     Entries(u64, registry::Snapshot),
     Images(u64, Vec<(usize, native::Icon)>),
-    Finished(Option<u32>, bool),
+    Finished(batch::Outcome),
+    Matches(cleanup::Mode, cleanup::Scan),
+    History(std::io::Result<(Vec<cleanup::Record>, usize)>),
+    Applied(std::io::Result<cleanup::Report>),
 }
 
 struct Ui {
@@ -102,6 +122,11 @@ struct Ui {
     scanning: Cell<bool>,
     running: Cell<bool>,
     confirming: Cell<bool>,
+    applying: Cell<bool>,
+    syncing: Cell<bool>,
+    preference: Cell<Option<bool>>,
+    queue: RefCell<batch::Queue>,
+    last_removed: RefCell<Vec<Entry>>,
     status: RefCell<String>,
     generation: Arc<AtomicU64>,
     tx: Sender<Event>,
@@ -234,7 +259,6 @@ impl Ui {
             WC_LISTVIEWW,
             "软件列表",
             LVS_REPORT
-                | LVS_SINGLESEL
                 | LVS_OWNERDATA
                 | LVS_SHOWSELALWAYS
                 | LVS_NOCOLUMNHEADER
@@ -266,6 +290,11 @@ impl Ui {
             scanning: Cell::default(),
             running: Cell::default(),
             confirming: Cell::default(),
+            applying: Cell::default(),
+            syncing: Cell::default(),
+            preference: Cell::default(),
+            queue: RefCell::default(),
+            last_removed: RefCell::default(),
             status: RefCell::default(),
             generation: Arc::new(AtomicU64::new(0)),
             tx,
@@ -277,13 +306,11 @@ impl Ui {
                 SetWindowSubclass(handle, Some(button_proc), id as usize, 0);
             }
         }
+        unsafe {
+            SetWindowSubclass(list, Some(list_proc), LIST as usize, 0);
+            SetWindowSubclass(edit, Some(search_proc), EDIT as usize, 0);
+        }
         send(edit, EM_SETLIMITTEXT, 256, 0);
-        send(
-            edit,
-            EM_SETCUEBANNER,
-            1,
-            w!("搜索名称、发布者或版本") as isize,
-        );
         show(ui.button(CLEAR), false);
         show(list, false);
         send(list, CCM_SETUNICODEFORMAT, 1, 0);
@@ -300,6 +327,7 @@ impl Ui {
             };
             send(list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
         }
+        ui.initial_theme();
         ui.scale_controls(scale);
         ui.relayout();
         ui.actions();
@@ -344,6 +372,9 @@ impl Ui {
         self.layout.set(l);
         for (i, &hwnd) in self.buttons.iter().enumerate() {
             place(hwnd, l.buttons[i]);
+            if matches!(BUTTONS[i], DETAILS | FOLDER | RECOVER) {
+                show(hwnd, l.buttons[i].right > l.buttons[i].left);
+            }
         }
         let end = if self.model.borrow().query.is_empty() {
             s.px(64)
@@ -371,6 +402,9 @@ impl Ui {
         invalidate(self.hwnd);
         invalidate(self.list);
     }
+    fn selection_count(&self) -> usize {
+        send(self.list, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize
+    }
     fn selected(&self) -> Option<usize> {
         let row = send(
             self.list,
@@ -380,63 +414,120 @@ impl Ui {
         );
         (row >= 0).then_some(row as usize)
     }
-    fn select(&self, index: Option<usize>) {
-        let mask = LVIS_SELECTED | LVIS_FOCUSED;
-        let mut state = LVITEMW {
+    fn indices(&self) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut prev = usize::MAX;
+        loop {
+            let i = send(self.list, LVM_GETNEXTITEM, prev, LVNI_SELECTED as isize);
+            if i < 0 || prev == i as usize {
+                break;
+            }
+            prev = i as usize;
+            rows.push(prev);
+        }
+        rows
+    }
+    fn entries(&self) -> Vec<Entry> {
+        let m = self.model.borrow();
+        self.indices()
+            .into_iter()
+            .filter_map(|i| m.row(i).map(|v| v.data.clone()))
+            .collect()
+    }
+    fn state(&self, row: usize, mask: u32, bits: u32) {
+        let state = LVITEMW {
             stateMask: mask,
-            state: 0,
+            state: bits,
             ..Default::default()
         };
         send(
             self.list,
             LVM_SETITEMSTATE,
-            usize::MAX,
+            row,
             &state as *const _ as isize,
         );
-        if let Some(row) = index {
-            state.state = mask;
-            send(
-                self.list,
-                LVM_SETITEMSTATE,
-                row,
-                &state as *const _ as isize,
-            );
-            send(self.list, LVM_ENSUREVISIBLE, row, 0);
+    }
+    fn select(&self, index: Option<usize>) {
+        self.set_rows(&index.into_iter().collect::<Vec<_>>())
+    }
+    fn set_rows(&self, indices: &[usize]) {
+        self.syncing.set(true);
+        self.state(usize::MAX, LVIS_SELECTED | LVIS_FOCUSED, 0);
+        for (idx, &row) in indices.iter().enumerate() {
+            let state = LVIS_SELECTED | if idx == 0 { LVIS_FOCUSED } else { 0 };
+            self.state(row, state, state);
         }
+        if let Some(&first) = indices.first() {
+            send(self.list, LVM_ENSUREVISIBLE, first, 0);
+        }
+        self.syncing.set(false);
+        self.actions();
+    }
+    fn toggle(&self, row: usize) {
+        if row >= self.model.borrow().visible.len() {
+            return;
+        }
+        let selected = send(self.list, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) != 0;
+        self.state(
+            row,
+            LVIS_SELECTED | LVIS_FOCUSED,
+            LVIS_FOCUSED | if selected { 0 } else { LVIS_SELECTED },
+        );
+        send(self.list, LVM_SETSELECTIONMARK, 0, row as isize);
+        self.actions();
+    }
+    fn select_all(&self, toggle: bool) {
+        let count = self.model.borrow().visible.len();
+        let bits = if toggle && self.selection_count() == count {
+            0
+        } else {
+            LVIS_SELECTED
+        };
+        self.state(usize::MAX, LVIS_SELECTED, bits);
+        self.actions();
     }
     fn entry(&self) -> Option<Entry> {
+        if self.selection_count() != 1 {
+            return None;
+        }
         let row = self.selected()?;
         self.model.borrow().row(row).map(|v| v.data.clone())
     }
     fn issue(&self) -> Option<&'static str> {
+        if self.selection_count() != 1 {
+            return None;
+        }
         let row = self.selected()?;
         self.model.borrow().row(row)?.issue
     }
     fn update_model(&self, apply: impl FnOnce(&mut Catalog), keep: bool) {
-        let remember = if keep {
-            self.entry().map(|e| e.source)
+        let remember: HashSet<Source> = if keep {
+            self.entries().into_iter().map(|e| e.source).collect()
         } else {
-            None
+            HashSet::new()
         };
         apply(&mut self.model.borrow_mut());
         self.synchronize(remember);
     }
-    fn synchronize(&self, selected: Option<Source>) {
-        let (n, position, blank) = {
+    fn synchronize(&self, selected: HashSet<Source>) {
+        let (n, positions, blank) = {
             let m = self.model.borrow();
             (
                 m.visible.len(),
-                selected.and_then(|s| {
-                    m.visible
-                        .iter()
-                        .position(|&idx| m.items[idx].data.source == s)
-                }),
+                m.visible
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &idx)| {
+                        selected.contains(&m.items[idx].data.source).then_some(i)
+                    })
+                    .collect::<Vec<_>>(),
                 m.query.is_empty(),
             )
         };
+        self.syncing.set(true);
         send(self.list, LVM_SETITEMCOUNT, n, 0);
-        self.select(position);
-        if position.is_none() && n > 0 {
+        self.set_rows(&positions);
+        if positions.is_empty() && n > 0 {
             send(self.list, LVM_ENSUREVISIBLE, 0, 0);
         }
         show(self.list, n > 0);
@@ -477,6 +568,18 @@ impl Ui {
             VK_A if focus == self.edit && ctrl => {
                 send(self.edit, EM_SETSEL, 0, -1);
             }
+            VK_A if focus == self.list && ctrl => self.select_all(false),
+            VK_SPACE if focus == self.list => {
+                let row = send(
+                    self.list,
+                    LVM_GETNEXTITEM,
+                    usize::MAX,
+                    LVNI_FOCUSED as isize,
+                );
+                if row >= 0 {
+                    self.toggle(row as usize);
+                }
+            }
             VK_F5 => self.handle_command(REFRESH),
             VK_ESCAPE => {
                 self.handle_command(CLEAR);
@@ -496,7 +599,9 @@ impl Ui {
                     self.select(Some(0));
                 }
             }
-            VK_DELETE if focus == self.list => self.handle_command(UNINSTALL),
+            VK_DELETE if focus == self.list && !self.running.get() => {
+                self.handle_command(UNINSTALL)
+            }
             VK_RETURN if focus == self.list => self.handle_command(DETAILS),
             VK_RETURN if self.buttons.contains(&focus) => {
                 send(focus, BM_CLICK, 0, 0);
@@ -519,6 +624,80 @@ impl Drop for Ui {
             }
         }
     }
+}
+
+unsafe extern "system" fn search_proc(
+    h: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        let result = DefSubclassProc(h, msg, wp, lp);
+        if theme::dark()
+            && matches!(msg, WM_PAINT | WM_PRINTCLIENT | WM_PRINT)
+            && GetWindowTextLengthW(h) == 0
+            && let Some(ui) = current()
+        {
+            let own = msg == WM_PAINT;
+            let dc = if own { GetDC(h) } else { wp as HDC };
+            if !dc.is_null() {
+                let mut area = client(h);
+                send(h, EM_GETRECT, 0, &mut area as *mut _ as isize);
+                area.left += ui.scale.get().px(1);
+                let canvas = Canvas::new(dc);
+                canvas.text(
+                    "搜索名称、发布者或版本",
+                    area,
+                    &ui.fonts.borrow().body,
+                    MUTED,
+                    DT_LEFT,
+                );
+                drop(canvas);
+                if own {
+                    ReleaseDC(h, dc);
+                }
+            }
+        }
+        result
+    }
+}
+
+unsafe extern "system" fn list_proc(
+    h: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+        && let Some(ui) = current()
+    {
+        let x = lp as i16 as i32;
+        if x >= 0 && x < ui.scale.get().px(45) {
+            if msg == WM_LBUTTONDOWN {
+                let mut hit = LVHITTESTINFO {
+                    pt: POINT {
+                        x,
+                        y: (lp >> 16) as i16 as i32,
+                    },
+                    ..Default::default()
+                };
+                let row = send(h, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
+                if row >= 0 {
+                    unsafe {
+                        SetFocus(h);
+                    }
+                    ui.toggle(row as usize);
+                }
+            }
+            return 0;
+        }
+    }
+    unsafe { DefSubclassProc(h, msg, wp, lp) }
 }
 
 unsafe extern "system" fn button_proc(
@@ -626,10 +805,14 @@ unsafe fn notification(ui: &Ui, lp: LPARAM) -> LRESULT {
                     );
                 }
             }
-            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => ui.actions(),
+            LVN_ITEMCHANGED | LVN_ODSTATECHANGED if !ui.syncing.get() => ui.actions(),
             NM_DBLCLK => {
                 let row = (*(lp as *const NMITEMACTIVATE)).iItem;
-                if row >= 0 && ui.selected() == Some(row as usize) {
+                if row >= 0
+                    && ui.selection_count() == 1
+                    && !ui.running.get()
+                    && ui.selected() == Some(row as usize)
+                {
                     ui.handle_command(UNINSTALL);
                 }
             }
@@ -657,10 +840,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 0
             }
             WM_ERASEBKGND => 1,
-            WM_CTLCOLOREDIT => {
-                SetTextColor(wp as HDC, TEXT);
-                SetBkColor(wp as HDC, WHITE);
-                GetStockObject(WHITE_BRUSH) as isize
+            WM_CTLCOLOREDIT => theme::field(wp as HDC, WHITE),
+            WM_SETTINGCHANGE if ui.preference.get().is_none() => {
+                ui.apply_theme();
+                0
             }
             WM_SIZE => {
                 if wp as u32 != SIZE_MINIMIZED {
@@ -719,6 +902,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_TIMER if wp == 7 => {
                 KillTimer(hwnd, 7);
                 ui.refresh();
+                0
+            }
+            WM_CLOSE if ui.applying.get() || ui.confirming.get() => 0,
+            WM_CLOSE if ui.running.get() && ui.queue.borrow().can_stop() => {
+                ui.stop_queue();
                 0
             }
             WM_DESTROY => {
