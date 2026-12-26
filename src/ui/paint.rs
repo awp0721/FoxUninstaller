@@ -1,0 +1,634 @@
+//! Small GDI drawing primitives. All measurements except pixel borders use logical pixels.
+use super::*;
+
+pub const fn rgb(hex: u32) -> u32 {
+    (hex >> 16) | (hex & 0xff00) | ((hex & 0xff) << 16)
+}
+pub const WHITE: u32 = rgb(0xffffff);
+pub const TEXT: u32 = rgb(0x202532);
+pub const SOFT: u32 = rgb(0x515a6b);
+pub const MUTED: u32 = rgb(0x697284);
+pub const FAINT: u32 = rgb(0x939aa7);
+pub const LINE: u32 = rgb(0xe5e8ee);
+pub const PALE: u32 = rgb(0xf7f8fa);
+pub const ACCENT: u32 = rgb(0xd84911);
+pub const WARM: u32 = rgb(0xfff2e9);
+
+#[derive(Clone, Copy)]
+pub struct Scale(pub u32);
+impl Scale {
+    pub fn px(self, v: i32) -> i32 {
+        ((v as i64 * self.0 as i64 + 48) / 96) as i32
+    }
+}
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+pub fn inset(mut r: RECT, x: i32, y: i32) -> RECT {
+    r.left += x;
+    r.right -= x;
+    r.top += y;
+    r.bottom -= y;
+    r
+}
+pub fn client(win: HWND) -> RECT {
+    let mut r = RECT::default();
+    unsafe {
+        GetClientRect(win, &mut r);
+    }
+    r
+}
+pub fn invalidate(win: HWND) {
+    unsafe {
+        InvalidateRect(win, null(), 0);
+    }
+}
+
+pub struct Font(HFONT);
+impl Font {
+    fn create(s: Scale, face: &str, height: i32, weight: u32) -> Self {
+        let f = unsafe {
+            CreateFontW(
+                -s.px(height),
+                0,
+                0,
+                0,
+                weight as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                wide(face).as_ptr(),
+            )
+        };
+        Self(f)
+    }
+    pub fn handle(&self) -> HFONT {
+        self.0
+    }
+}
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.0);
+        }
+    }
+}
+pub struct Fonts {
+    pub title: Font,
+    pub body: Font,
+    pub small: Font,
+    pub bold: Font,
+    pub regular: Font,
+    pub symbol: Font,
+    pub arrow: Font,
+    pub mini: Font,
+    pub empty: Font,
+}
+impl Fonts {
+    pub fn new(s: Scale) -> Self {
+        let make = |h, w| Font::create(s, "Microsoft YaHei UI", h, w);
+        let glyph = |h| Font::create(s, "Segoe MDL2 Assets", h, FW_NORMAL);
+        Self {
+            title: Font::create(s, "Segoe UI", 21, FW_SEMIBOLD),
+            body: make(14, FW_NORMAL),
+            small: make(12, FW_NORMAL),
+            bold: make(14, FW_SEMIBOLD),
+            regular: make(13, FW_NORMAL),
+            symbol: glyph(16),
+            arrow: glyph(10),
+            mini: glyph(13),
+            empty: glyph(30),
+        }
+    }
+}
+
+pub struct Canvas {
+    pub dc: HDC,
+    save: i32,
+}
+impl Canvas {
+    pub fn new(dc: HDC) -> Self {
+        unsafe {
+            let save = SaveDC(dc);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SelectObject(dc, GetStockObject(DC_PEN));
+            Self { dc, save }
+        }
+    }
+    pub fn fill(&self, r: RECT, color: u32) {
+        unsafe {
+            SetDCBrushColor(self.dc, color);
+            FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
+        }
+    }
+    pub fn round(&self, r: RECT, diam: i32, bg: u32, border: u32) {
+        unsafe {
+            SetDCBrushColor(self.dc, bg);
+            SetDCPenColor(self.dc, border);
+            RoundRect(self.dc, r.left, r.top, r.right, r.bottom, diam, diam);
+        }
+    }
+    pub fn text(&self, label: &str, mut r: RECT, font: &Font, color: u32, alignment: u32) {
+        if r.right <= r.left || r.bottom <= r.top {
+            return;
+        }
+        let label: Vec<u16> = label.encode_utf16().collect();
+        unsafe {
+            SelectObject(self.dc, font.0);
+            SetTextColor(self.dc, color);
+            DrawTextW(
+                self.dc,
+                label.as_ptr(),
+                label.len() as i32,
+                &mut r,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | alignment,
+            );
+        }
+    }
+    pub fn width(&self, label: &str, font: &Font) -> i32 {
+        let mut size = SIZE::default();
+        let label: Vec<u16> = label.encode_utf16().collect();
+        unsafe {
+            SelectObject(self.dc, font.0);
+            GetTextExtentPoint32W(self.dc, label.as_ptr(), label.len() as i32, &mut size);
+        }
+        size.cx
+    }
+    pub fn icon(&self, icon: HICON, x: i32, y: i32, size: i32) {
+        if !icon.is_null() {
+            unsafe {
+                DrawIconEx(self.dc, x, y, icon, size, size, 0, null_mut(), DI_NORMAL);
+            }
+        }
+    }
+    pub fn focus(&self, area: RECT) {
+        unsafe {
+            DrawFocusRect(self.dc, &area);
+        }
+    }
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            RestoreDC(self.dc, self.save);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Layout {
+    pub search: RECT,
+    pub list: RECT,
+    pub status: RECT,
+    pub buttons: [RECT; BUTTONS.len()],
+    pub columns: [i32; 6],
+}
+impl Layout {
+    pub fn new(s: Scale, w: i32, h: i32) -> Self {
+        let px = |n| s.px(n);
+        let mut b = [RECT::default(); BUTTONS.len()];
+        let x = w - px(20);
+        let search_right = x - px(132);
+        let search_width = (w * 37 / 100)
+            .clamp(px(242), px(400))
+            .min(search_right - px(264));
+        let search = rect(search_right - search_width, px(17), search_width, px(38));
+        b[0] = rect(x - px(120), px(17), px(76), px(38)); // Refresh
+        b[1] = rect(x - px(36), px(17), px(36), px(38)); // Menu
+        b[2] = rect(
+            search.right - px(32),
+            search.top + px(4),
+            px(28),
+            search.bottom - search.top - px(8),
+        );
+        b[3] = rect(px(14), px(78), px(92), px(50));
+        b[4] = rect(px(112), px(78), px(88), px(50));
+        b[5] = rect(px(206), px(78), px(88), px(50));
+        b[6] = rect(x - px(210), px(83), px(110), px(34));
+        b[7] = rect(x - px(90), px(83), px(90), px(34));
+        b[13] = rect(x - px(299), px(83), px(79), px(34));
+        let status = rect(0, h - px(37), w, px(37));
+        let list = rect(0, px(165), w, (status.top - px(165)).max(1));
+        let last = w - px(17);
+        let date = (w * 14 / 100).clamp(px(102), px(160));
+        let amount = (w * 11 / 100).clamp(px(92), px(155));
+        let ver = (w * 16 / 100).clamp(px(105), px(240));
+        let publisher = w * 21 / 100;
+        let columns = [
+            0,
+            last - date - amount - ver - publisher,
+            last - date - amount - ver,
+            last - date - amount,
+            last - date,
+            last,
+        ];
+        for i in 0..5 {
+            b[8 + i] = rect(
+                columns[i],
+                px(129),
+                columns[i + 1] - columns[i],
+                list.top - px(129),
+            );
+        }
+        Self {
+            search,
+            list,
+            status,
+            buttons: b,
+            columns,
+        }
+    }
+}
+
+impl Ui {
+    pub fn draw_background(&self, dc: HDC) {
+        let c = Canvas::new(dc);
+        let s = self.scale.get();
+        let px = |v| s.px(v);
+        let fonts = self.fonts.borrow();
+        let f = &*fonts;
+        let r = client(self.hwnd);
+        let w = r.right;
+        let l = self.layout.get();
+        c.fill(r, WHITE);
+        c.fill(rect(0, px(72), w, 1), LINE);
+        c.icon(self.logo.get(), px(20), px(15), px(42));
+        c.text(
+            "Fox Uninstaller",
+            rect(px(71), 0, px(178), px(71)),
+            &f.title,
+            TEXT,
+            DT_LEFT,
+        );
+        let brand = px(71) + c.width("Fox Uninstaller", &f.title);
+        if l.search.left > brand + px(90) {
+            c.fill(rect(brand + px(15), px(27), 1, px(19)), LINE);
+            c.text(
+                "卸载狐",
+                rect(brand + px(30), 0, px(56), px(73)),
+                &f.regular,
+                MUTED,
+                DT_LEFT,
+            );
+        }
+        let focused = unsafe { GetFocus() } == self.edit;
+        let border = if focused { ACCENT } else { rgb(0xd6dae1) };
+        c.round(l.search, px(14), WHITE, border);
+        if focused {
+            c.fill(
+                rect(
+                    l.search.left + px(6),
+                    l.search.bottom - 2,
+                    l.search.right - l.search.left - px(12),
+                    2,
+                ),
+                ACCENT,
+            );
+        }
+        c.text(
+            "\u{e721}",
+            rect(l.search.left + px(4), l.search.top, px(33), px(38)),
+            &f.symbol,
+            if focused { ACCENT } else { MUTED },
+            DT_CENTER,
+        );
+        let model = self.model.borrow();
+        if model.query.is_empty() {
+            let key = rect(
+                l.search.right - px(58),
+                l.search.top + px(8),
+                px(49),
+                px(22),
+            );
+            c.round(key, px(7), PALE, LINE);
+            c.text("Ctrl+F", key, &f.small, MUTED, DT_CENTER);
+        }
+        c.fill(rect(0, px(128), w, 1), LINE);
+        c.fill(rect(0, px(129), w, l.list.top - px(129)), PALE);
+        c.fill(rect(0, l.list.top - 1, w, 1), LINE);
+        if model.visible.is_empty() {
+            let y = (l.list.top + l.list.bottom) / 2;
+            let (title, hint) = if self.scanning.get() {
+                ("正在读取已安装的软件…", "")
+            } else if !model.query.is_empty() {
+                ("没有匹配的软件", "请更换关键词，或按 Esc 清空搜索。")
+            } else {
+                ("此范围内没有软件", "可切换到全部应用，或按 F5 刷新。")
+            };
+            c.text(
+                if self.scanning.get() {
+                    "\u{e72c}"
+                } else {
+                    "\u{e721}"
+                },
+                rect(0, y - px(61), w, px(45)),
+                &f.empty,
+                FAINT,
+                DT_CENTER,
+            );
+            c.text(
+                title,
+                rect(0, y - px(9), w, px(28)),
+                &f.bold,
+                TEXT,
+                DT_CENTER,
+            );
+            c.text(
+                hint,
+                rect(0, y + px(21), w, px(24)),
+                &f.regular,
+                MUTED,
+                DT_CENTER,
+            );
+        }
+        c.fill(l.status, PALE);
+        c.fill(rect(0, l.status.top, w, 1), LINE);
+        let stats = if model.known_sizes > 0 {
+            format!(
+                "{} 个应用     ·     已知大小 {}  ({} 项)",
+                model.visible.len(),
+                catalog::size(Some(model.total_kib)),
+                model.known_sizes
+            )
+        } else {
+            format!("{} 个应用", model.visible.len())
+        };
+        let bar = inset(l.status, px(22), 0);
+        c.text(
+            &stats,
+            rect(bar.left, bar.top, w / 2 - px(18), bar.bottom - bar.top),
+            &f.small,
+            SOFT,
+            DT_LEFT,
+        );
+        let note = self.status.borrow();
+        let message = if self.scanning.get() {
+            "正在刷新…"
+        } else if self.running.get() {
+            "正在等待卸载程序退出…"
+        } else if self.issue().is_some() {
+            "此项只读，点击「详情」查看原因"
+        } else {
+            note.as_str()
+        };
+        c.text(
+            message,
+            RECT { left: w / 2, ..bar },
+            &f.small,
+            MUTED,
+            DT_RIGHT,
+        );
+    }
+
+    pub fn draw_button(&self, di: &DRAWITEMSTRUCT) {
+        let id = di.CtlID;
+        let c = Canvas::new(di.hDC);
+        let s = self.scale.get();
+        let px = |n| s.px(n);
+        let fonts = self.fonts.borrow();
+        let f = &*fonts;
+        let r = di.rcItem;
+        let w = r.right;
+        let h = r.bottom;
+        let down = di.itemState & ODS_SELECTED != 0;
+        let active = di.itemState & ODS_DISABLED == 0;
+        let hover = (self.hot.get() == id || down) && active;
+        let fg = if !active {
+            FAINT
+        } else if down {
+            ACCENT
+        } else {
+            TEXT
+        };
+        c.fill(r, WHITE);
+        match id {
+            REFRESH | DETAILS | FOLDER | UNINSTALL => {
+                let (icon, title) = match id {
+                    DETAILS => ("\u{e946}", "详情"),
+                    REFRESH => ("\u{e72c}", "刷新"),
+                    FOLDER => ("\u{e8b7}", "打开目录"),
+                    _ => ("\u{e74d}", "卸载"),
+                };
+                let (bg, stroke, ink) = if id == UNINSTALL {
+                    let color = if !active {
+                        rgb(0xfcede6)
+                    } else if down {
+                        rgb(0xae3204)
+                    } else if hover {
+                        rgb(0xc83d0b)
+                    } else {
+                        ACCENT
+                    };
+                    (color, color, if active { WHITE } else { rgb(0xaa6448) })
+                } else if id == REFRESH {
+                    let color = if hover { rgb(0xf0f2f5) } else { WHITE };
+                    (color, color, fg)
+                } else {
+                    (
+                        if hover { PALE } else { WHITE },
+                        if active { rgb(0xd6dae1) } else { LINE },
+                        fg,
+                    )
+                };
+                c.round(r, px(13), bg, stroke);
+                let font = if id == UNINSTALL { &f.bold } else { &f.regular };
+                let tw = c.width(title, font);
+                let x = (w - tw - px(22)) / 2;
+                c.text(icon, rect(x, 0, px(16), h), &f.mini, ink, DT_CENTER);
+                c.text(
+                    title,
+                    rect(x + px(22), 0, tw + px(4), h),
+                    font,
+                    ink,
+                    DT_LEFT,
+                );
+            }
+            MENU | CLEAR => {
+                if hover {
+                    c.round(inset(r, 1, 1), px(10), PALE, PALE);
+                }
+                c.text(
+                    if id == MENU { "\u{e712}" } else { "\u{e711}" },
+                    r,
+                    if id == MENU { &f.symbol } else { &f.mini },
+                    fg,
+                    DT_CENTER,
+                );
+            }
+            ALL | USER | MACHINE => {
+                let (scope, title) = scope_label(id);
+                let chosen = self.model.borrow().scope == scope;
+                let color = if chosen {
+                    ACCENT
+                } else if hover {
+                    TEXT
+                } else {
+                    SOFT
+                };
+                if hover {
+                    c.round(inset(r, px(3), px(7)), px(12), PALE, PALE);
+                }
+                c.text(
+                    title,
+                    inset(r, 0, px(1)),
+                    if chosen { &f.bold } else { &f.body },
+                    color,
+                    DT_CENTER,
+                );
+                if chosen {
+                    c.round(
+                        rect(px(14), h - px(3), w - px(28), px(3)),
+                        px(3),
+                        ACCENT,
+                        ACCENT,
+                    );
+                }
+            }
+            FIRST_COL..=LAST_COL => {
+                let i = (id - FIRST_COL) as usize;
+                let m = self.model.borrow();
+                let sorted = m.sort == COLUMNS[i];
+                c.fill(r, if hover { rgb(0xeef0f4) } else { PALE });
+                c.fill(rect(0, h - 1, w, 1), LINE);
+                let icon = if m.descending { "\u{e70d}" } else { "\u{e70e}" };
+                let right = i == 3;
+                let label = LABELS[i];
+                let tw = c.width(label, &f.regular);
+                let x = if right {
+                    w - px(21) - tw
+                } else if i == 0 {
+                    px(24)
+                } else {
+                    px(12)
+                };
+                c.text(
+                    label,
+                    rect(x, 0, tw + px(3), h),
+                    &f.regular,
+                    if sorted { TEXT } else { SOFT },
+                    DT_LEFT,
+                );
+                if sorted {
+                    c.text(
+                        icon,
+                        rect(
+                            if right { x - px(18) } else { x + tw + px(5) },
+                            0,
+                            px(14),
+                            h,
+                        ),
+                        &f.arrow,
+                        ACCENT,
+                        DT_CENTER,
+                    );
+                }
+            }
+            _ => {}
+        }
+        if di.itemState & ODS_FOCUS != 0 && di.itemState & ODS_NOFOCUSRECT == 0 {
+            c.focus(inset(r, px(4), px(4)))
+        }
+    }
+
+    pub fn draw_row(&self, draw: &NMCUSTOMDRAW) {
+        let idx = draw.dwItemSpec;
+        let m = self.model.borrow();
+        let Some(&item_id) = m.visible.get(idx) else {
+            return;
+        };
+        let item = &m.items[item_id];
+        let s = self.scale.get();
+        let px = |n| s.px(n);
+        let l = self.layout.get();
+        let fonts = self.fonts.borrow();
+        let f = &*fonts;
+        let c = Canvas::new(draw.hdc);
+        let mut r = draw.rc;
+        r.left = 0;
+        r.right = client(self.list).right;
+        let h = r.bottom - r.top;
+        let state = unsafe {
+            SendMessageW(
+                self.list,
+                LVM_GETITEMSTATE,
+                idx,
+                (LVIS_SELECTED | LVIS_FOCUSED) as isize,
+            )
+        } as u32;
+        let selected = state & LVIS_SELECTED != 0;
+        let hot = draw.uItemState & CDIS_HOT != 0;
+        c.fill(
+            r,
+            if selected {
+                WARM
+            } else if hot {
+                rgb(0xf6f8fc)
+            } else {
+                WHITE
+            },
+        );
+        c.fill(
+            rect(px(22), r.bottom - 1, r.right - px(38), 1),
+            rgb(0xf0f1f4),
+        );
+        if selected {
+            c.round(
+                rect(px(5), r.top + px(7), px(3), h - px(14)),
+                px(3),
+                ACCENT,
+                ACCENT,
+            );
+        }
+        let side = px(24);
+        let x = px(22);
+        let y = r.top + (h - side) / 2;
+        if let Some(icon) = self.icons.borrow().get(item_id).and_then(Option::as_ref) {
+            c.icon(icon.handle(), x, y, side);
+        } else {
+            let first = item.data.name.chars().next().unwrap_or('?');
+            let palette = [
+                (0xe9f0ff, 0x345da8),
+                (0xeae8fa, 0x6155a3),
+                (0xe2f4f1, 0x236c62),
+                (0xfdece1, 0x9e4c21),
+                (0xe9edf4, 0x4a587a),
+            ];
+            let (bg, fg) = palette[first as usize % palette.len()];
+            let tile = rect(x, y, side, side);
+            c.round(tile, px(10), rgb(bg), rgb(bg));
+            c.text(
+                &first.to_uppercase().to_string(),
+                tile,
+                &f.regular,
+                rgb(fg),
+                DT_CENTER,
+            );
+        }
+        for (i, col) in COLUMNS.iter().enumerate() {
+            let left = if i == 0 {
+                px(58)
+            } else {
+                l.columns[i] + px(12)
+            };
+            let right = l.columns[i + 1] - if i == 3 { px(21) } else { px(10) };
+            c.text(
+                item.field(*col),
+                rect(left, r.top, right - left, h),
+                if i == 0 { &f.body } else { &f.regular },
+                if i == 0 { TEXT } else { SOFT },
+                if i == 3 { DT_RIGHT } else { DT_LEFT },
+            );
+        }
+    }
+}

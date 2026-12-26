@@ -1,0 +1,221 @@
+//! Exercise our own hidden window. Never select an entry for uninstallation from the real registry.
+use super::*;
+use crate::catalog::{Item, fixture};
+use std::time::{Duration, Instant};
+
+fn examples() -> Vec<Item> {
+    let rows = [
+        ("Atlas Studio", "Atlas Software", "4.2.9", 873_520),
+        ("Aurora PDF 阅读器", "Aurora Tools", "8.4.1", 65_536),
+        ("Bluebird Music", "Bluebird", "1.1.0", 67_017),
+        ("Cloud Desk", "Northwind Labs", "24.8.3.245", 152_018),
+        ("Dune Browser", "Dune Software", "129.0.4", 310_014),
+        ("Echo Studio", "Echo Project", "2026.1.4", 2_430_618),
+        ("Fox Notes", "Fox Tools", "0.8.1", 12_345),
+        ("Harbor Mail", "Harbor", "2.2", 0),
+        ("Ink 画板", "Ink Studio", "9.2", 212_384),
+        ("Juniper", "Juniper Labs", "22.01", 3_831),
+        ("Lumen Photo", "Lumen Group", "0.8.1", 234_845),
+        ("Maple Sync", "Maple Studio", "10.5.6.0", 718_482),
+        ("Nova Audio", "Nova", "3.1", 172_508),
+        ("Orbit 客户端", "Orbit", "7.2", 36_864),
+        ("Pine Writer", "Pine", "0.7.5", 56_818),
+        ("Quartz Runner", "Quartz", "2.5.6", 896_725),
+        ("River Calendar", "River", "10.4", 50_100),
+        ("Tide Player", "Tide Studio", "4.2", 119_104),
+    ];
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, (name, publisher, version, kib))| {
+            let mut item = fixture(
+                name,
+                publisher,
+                version,
+                (kib > 0).then_some(kib),
+                i % 2 == 0,
+            );
+            item.date = format!("2026-{:02}-{:02}", 12 - i / 3, 24 - i);
+            item.location = Some(std::env::current_dir().unwrap());
+            if i != 0 {
+                item.command = format!("\"{}\"", std::env::current_exe().unwrap().display());
+            }
+            if i == 6 {
+                item.icon = std::env::current_dir()
+                    .unwrap()
+                    .join("assets/fox.ico")
+                    .display()
+                    .to_string();
+            }
+            Item::new(item)
+        })
+        .collect()
+}
+
+fn capture(ui: &Ui, tag: &str) {
+    if std::env::var_os("FOX_CAPTURE").is_none() {
+        return;
+    }
+    let bounds = client(ui.hwnd);
+    let (w, h) = (bounds.right, bounds.bottom);
+    unsafe {
+        let win_dc = GetDC(ui.hwnd);
+        let dc = CreateCompatibleDC(win_dc);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let bmp = CreateDIBSection(win_dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        assert!(!bmp.is_null() && !ptr.is_null());
+        let old = SelectObject(dc, bmp);
+        ui.draw_background(dc);
+        for control in ui.buttons.iter().copied().chain([ui.edit, ui.list]) {
+            if GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
+                continue;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(control, &mut rect);
+            let mut p = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            ScreenToClient(ui.hwnd, &mut p);
+            let saved = SaveDC(dc);
+            SetViewportOrgEx(dc, p.x, p.y, null_mut());
+            IntersectClipRect(dc, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
+            send(
+                control,
+                WM_PRINT,
+                dc as usize,
+                (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND) as isize,
+            );
+            RestoreDC(dc, saved);
+        }
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(ptr as *const u8, (w * h * 4) as usize);
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in pixels.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        ReleaseDC(ui.hwnd, win_dc);
+        std::fs::create_dir_all("target/previews").unwrap();
+        std::fs::write(format!("target/previews/{tag}-{w}x{h}.rgb"), rgb).unwrap();
+    }
+}
+
+#[test]
+fn window_filter_sort_selection_and_resize() {
+    let ui = Ui::new().unwrap();
+    let list = examples();
+    ui.scale_controls(Scale(96));
+    place(ui.hwnd, rect(0, 0, 1050, 720));
+    ui.relayout();
+    ui.icons.replace(
+        list.iter()
+            .map(|i| {
+                if i.data.icon.is_empty() {
+                    None
+                } else {
+                    native::Icon::load(&i.data, 24)
+                }
+            })
+            .collect(),
+    );
+    ui.status.replace("已刷新  16:42".into());
+    ui.update_model(|m| m.replace(list), false);
+    assert_eq!(send(ui.list, LVM_GETITEMCOUNT, 0, 0), 18);
+    assert!(!ui.logo.get().is_null());
+    assert!(ui.icons.borrow()[6].is_some());
+    assert_eq!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+    ui.select(Some(0));
+    assert_eq!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(DETAILS)) }, 0);
+    ui.select(Some(6));
+    assert_eq!(ui.entry().unwrap().name, "Fox Notes");
+    assert!(ui.issue().is_none());
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+    capture(&ui, "wide");
+    // Test-only dialog callback cancels. Selection and focus protections must be restored.
+    ui.handle_command(UNINSTALL);
+    assert!(!ui.confirming.get() && !ui.running.get());
+    assert_eq!(ui.entry().unwrap().name, "Fox Notes");
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+    ui.handle_command(FIRST_COL + 3);
+    assert_eq!(ui.model.borrow().visible[0], 5);
+    assert_eq!(ui.entry().unwrap().name, "Fox Notes");
+    ui.handle_command(FIRST_COL + 3);
+    assert_eq!(ui.entry().unwrap().name, "Fox Notes");
+    unsafe {
+        SetWindowTextW(ui.edit, w!("fox tools"));
+    }
+    assert_eq!(send(ui.list, LVM_GETITEMCOUNT, 0, 0), 1);
+    assert!(ui.entry().is_none());
+    ui.handle_command(MACHINE);
+    assert_eq!(send(ui.list, LVM_GETITEMCOUNT, 0, 0), 0);
+    assert_eq!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+    capture(&ui, "empty");
+    ui.handle_command(CLEAR);
+    assert_eq!(send(ui.list, LVM_GETITEMCOUNT, 0, 0), 9);
+    ui.handle_command(ALL);
+    place(ui.hwnd, rect(0, 0, 748, 480));
+    ui.relayout();
+    ui.select(Some(1));
+    capture(&ui, "small");
+    ui.scale_controls(Scale(144));
+    place(ui.hwnd, rect(0, 0, 1490, 990));
+    ui.relayout();
+    capture(&ui, "dpi150");
+    assert!(ui.layout.get().columns.windows(2).all(|w| w[1] > w[0]));
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+    assert!(current().is_none());
+}
+
+#[test]
+fn asynchronous_live_read_only_scan() {
+    let ui = Ui::new().unwrap();
+    ui.refresh();
+    let start = Instant::now();
+    let mut msg = MSG::default();
+    while ui.scanning.get() || ui.icons.borrow().iter().all(Option::is_none) {
+        unsafe {
+            while PeekMessageW(&mut msg, ui.hwnd, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !ui.scanning.get() && start.elapsed() > Duration::from_secs(2) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "scan timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let m = ui.model.borrow();
+    assert_eq!(
+        send(ui.list, LVM_GETITEMCOUNT, 0, 0) as usize,
+        m.visible.len()
+    );
+    println!(
+        "Window ready in {:?}, {} visible, {} icons in first batches",
+        start.elapsed(),
+        m.visible.len(),
+        ui.icons.borrow().iter().flatten().count()
+    );
+    assert!(ui.entry().is_none());
+    drop(m);
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}

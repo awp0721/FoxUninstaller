@@ -1,0 +1,783 @@
+//! All window and list state belongs to the UI thread. Workers only post data to a channel.
+mod actions;
+mod paint;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    catalog::{self, COLUMNS, Catalog, Entry, LABELS, Scope, Source},
+    command, native, registry, wide,
+};
+use paint::*;
+use std::{
+    cell::{Cell, RefCell},
+    mem::size_of,
+    ptr::{null, null_mut},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
+        UI::{
+            Controls::*,
+            HiDpi::*,
+            Input::KeyboardAndMouse::*,
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::w,
+};
+
+const EDIT: u32 = 101;
+const LIST: u32 = 102;
+const REFRESH: u32 = 103;
+const MENU: u32 = 104;
+const CLEAR: u32 = 105;
+const ALL: u32 = 106;
+const USER: u32 = 107;
+const MACHINE: u32 = 108;
+const FOLDER: u32 = 109;
+const UNINSTALL: u32 = 110;
+const DETAILS: u32 = 111;
+const SYSTEM: u32 = 112;
+const ABOUT: u32 = 113;
+const SETTINGS: u32 = 114;
+const LICENSES: u32 = 115;
+const FIRST_COL: u32 = 120;
+const LAST_COL: u32 = 124;
+const DATA_READY: u32 = WM_APP + 1;
+const BUTTONS: [u32; 14] = [
+    REFRESH, MENU, CLEAR, ALL, USER, MACHINE, FOLDER, UNINSTALL, 120, 121, 122, 123, 124, DETAILS,
+];
+const CLASS: *const u16 = w!("FoxUninstaller.Window.1");
+
+fn scope_label(id: u32) -> (Scope, &'static str) {
+    match id {
+        USER => (Scope::Personal, "当前用户"),
+        MACHINE => (Scope::Machine, "所有用户"),
+        _ => (Scope::All, "全部应用"),
+    }
+}
+fn button_label(id: u32) -> &'static str {
+    match id {
+        REFRESH => "刷新",
+        MENU => "更多选项",
+        CLEAR => "清空搜索",
+        ALL | USER | MACHINE => scope_label(id).1,
+        DETAILS => "详情",
+        FOLDER => "打开目录",
+        UNINSTALL => "卸载",
+        FIRST_COL..=LAST_COL => LABELS[(id - FIRST_COL) as usize],
+        _ => "",
+    }
+}
+
+enum Event {
+    Entries(u64, registry::Snapshot),
+    Images(u64, Vec<(usize, native::Icon)>),
+    Finished(Option<u32>, bool),
+}
+
+struct Ui {
+    hwnd: HWND,
+    list: HWND,
+    edit: HWND,
+    buttons: [HWND; BUTTONS.len()],
+    scale: Cell<Scale>,
+    fonts: RefCell<Fonts>,
+    logo: Cell<HICON>,
+    rows: Cell<HIMAGELIST>,
+    layout: Cell<Layout>,
+    hot: Cell<u32>,
+    model: RefCell<Catalog>,
+    icons: RefCell<Vec<Option<native::Icon>>>,
+    scanning: Cell<bool>,
+    running: Cell<bool>,
+    confirming: Cell<bool>,
+    status: RefCell<String>,
+    generation: Arc<AtomicU64>,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+}
+
+thread_local! {static CURRENT:RefCell<Option<Rc<Ui>>>=const{RefCell::new(None)};}
+fn current() -> Option<Rc<Ui>> {
+    CURRENT.with(|slot| slot.borrow().clone())
+}
+fn module() -> HINSTANCE {
+    unsafe { GetModuleHandleW(null()) }
+}
+fn logo(size: i32) -> HICON {
+    unsafe {
+        LoadImageW(
+            module(),
+            101usize as _,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
+fn place(hwnd: HWND, r: RECT) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            r.left,
+            r.top,
+            (r.right - r.left).max(1),
+            (r.bottom - r.top).max(1),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+fn show(win: HWND, on: bool) {
+    unsafe {
+        ShowWindow(win, if on { SW_SHOWNA } else { SW_HIDE });
+    }
+}
+fn send(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    unsafe { SendMessageW(hwnd, msg, wp, lp) }
+}
+
+fn create_frame() -> Result<HWND, String> {
+    unsafe {
+        let init = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+        };
+        if InitCommonControlsEx(&init) == 0 {
+            return Err("Windows 公共控件初始化失败。".into());
+        }
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            hInstance: module(),
+            lpszClassName: CLASS,
+            hIcon: LoadIconW(module(), 101usize as _),
+            hIconSm: LoadImageW(module(), 101usize as _, IMAGE_ICON, 16, 16, LR_SHARED),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpfnWndProc: Some(window_proc),
+            ..Default::default()
+        };
+        if RegisterClassExW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let s = Scale(GetDpiForSystem().max(96));
+        let mut work = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) == 0 {
+            work = rect(
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            );
+        }
+        let (w, h) = (work.right - work.left, work.bottom - work.top);
+        let (cw, ch) = (
+            s.px(1050).min(w - s.px(40)).max(520),
+            s.px(720).min(h - s.px(36)).max(350),
+        );
+        let hwnd = CreateWindowExW(
+            0,
+            CLASS,
+            w!("Fox Uninstaller · 卸载狐"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            work.left + (w - cw) / 2,
+            work.top + (h - ch) / 2,
+            cw,
+            ch,
+            null_mut(),
+            null_mut(),
+            module(),
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        Ok(hwnd)
+    }
+}
+
+impl Ui {
+    fn new() -> Result<Rc<Self>, String> {
+        let hwnd = create_frame()?;
+        let child = |class: *const u16, label: &str, flags: u32, id: u32| unsafe {
+            CreateWindowExW(
+                0,
+                class,
+                wide(label).as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | flags,
+                0,
+                0,
+                1,
+                1,
+                hwnd,
+                id as usize as HMENU,
+                module(),
+                null(),
+            )
+        };
+        let edit = child(WC_EDITW, "", ES_AUTOHSCROLL as u32, EDIT);
+        let buttons =
+            BUTTONS.map(|id| child(WC_BUTTONW, button_label(id), BS_OWNERDRAW as u32, id));
+        let list = child(
+            WC_LISTVIEWW,
+            "软件列表",
+            LVS_REPORT
+                | LVS_SINGLESEL
+                | LVS_OWNERDATA
+                | LVS_SHOWSELALWAYS
+                | LVS_NOCOLUMNHEADER
+                | LVS_SHAREIMAGELISTS,
+            LIST,
+        );
+        if edit.is_null() || list.is_null() || buttons.iter().any(|h| h.is_null()) {
+            let err = std::io::Error::last_os_error().to_string();
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            return Err(err);
+        }
+        let (tx, rx) = mpsc::channel();
+        let scale = Scale(unsafe { GetDpiForWindow(hwnd) }.max(96));
+        let ui = Rc::new(Self {
+            hwnd,
+            list,
+            edit,
+            buttons,
+            scale: Cell::new(scale),
+            fonts: RefCell::new(Fonts::new(scale)),
+            logo: Cell::new(null_mut()),
+            rows: Cell::new(0),
+            layout: Cell::default(),
+            hot: Cell::default(),
+            model: RefCell::default(),
+            icons: RefCell::default(),
+            scanning: Cell::default(),
+            running: Cell::default(),
+            confirming: Cell::default(),
+            status: RefCell::default(),
+            generation: Arc::new(AtomicU64::new(0)),
+            tx,
+            rx,
+        });
+        CURRENT.with(|v| *v.borrow_mut() = Some(ui.clone()));
+        for (&handle, &id) in buttons.iter().zip(&BUTTONS) {
+            unsafe {
+                SetWindowSubclass(handle, Some(button_proc), id as usize, 0);
+            }
+        }
+        send(edit, EM_SETLIMITTEXT, 256, 0);
+        send(
+            edit,
+            EM_SETCUEBANNER,
+            1,
+            w!("搜索名称、发布者或版本") as isize,
+        );
+        show(ui.button(CLEAR), false);
+        show(list, false);
+        send(list, CCM_SETUNICODEFORMAT, 1, 0);
+        let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
+        send(list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as usize, ex as isize);
+        for (i, label) in LABELS.iter().enumerate() {
+            let mut text = wide(label);
+            let col = LVCOLUMNW {
+                mask: LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                cx: 1,
+                iSubItem: i as i32,
+                pszText: text.as_mut_ptr(),
+                ..Default::default()
+            };
+            send(list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
+        }
+        ui.scale_controls(scale);
+        ui.relayout();
+        ui.actions();
+        Ok(ui)
+    }
+    fn button(&self, id: u32) -> HWND {
+        self.buttons[BUTTONS
+            .iter()
+            .position(|&id0| id0 == id)
+            .expect("known control ID")]
+    }
+    fn scale_controls(&self, s: Scale) {
+        self.scale.set(s);
+        let fonts = Fonts::new(s);
+        send(self.edit, WM_SETFONT, fonts.body.handle() as usize, 0);
+        send(self.list, WM_SETFONT, fonts.body.handle() as usize, 0);
+        self.fonts.replace(fonts);
+        let old = self.logo.replace(logo(s.px(42)));
+        if !old.is_null() {
+            unsafe {
+                DestroyIcon(old);
+            }
+        }
+        let rows = unsafe { ImageList_Create(1, s.px(39), ILC_COLOR32, 1, 1) };
+        if rows != 0 {
+            send(self.list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, rows);
+            let prev = self.rows.replace(rows);
+            if prev != 0 {
+                unsafe {
+                    ImageList_Destroy(prev);
+                }
+            }
+        }
+    }
+    fn relayout(&self) {
+        let r = client(self.hwnd);
+        if r.right < 1 || r.bottom < 1 {
+            return;
+        }
+        let s = self.scale.get();
+        let l = Layout::new(s, r.right, r.bottom);
+        self.layout.set(l);
+        for (i, &hwnd) in self.buttons.iter().enumerate() {
+            place(hwnd, l.buttons[i]);
+        }
+        let end = if self.model.borrow().query.is_empty() {
+            s.px(64)
+        } else {
+            s.px(35)
+        };
+        place(
+            self.edit,
+            RECT {
+                left: l.search.left + s.px(38),
+                top: l.search.top + s.px(9),
+                right: l.search.right - end,
+                bottom: l.search.bottom - s.px(5),
+            },
+        );
+        place(self.list, l.list);
+        for i in 0..5 {
+            send(
+                self.list,
+                LVM_SETCOLUMNWIDTH,
+                i,
+                (l.columns[i + 1] - l.columns[i]).max(1) as isize,
+            );
+        }
+        invalidate(self.hwnd);
+        invalidate(self.list);
+    }
+    fn selected(&self) -> Option<usize> {
+        let row = send(
+            self.list,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_SELECTED as isize,
+        );
+        (row >= 0).then_some(row as usize)
+    }
+    fn select(&self, index: Option<usize>) {
+        let mask = LVIS_SELECTED | LVIS_FOCUSED;
+        let mut state = LVITEMW {
+            stateMask: mask,
+            state: 0,
+            ..Default::default()
+        };
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            usize::MAX,
+            &state as *const _ as isize,
+        );
+        if let Some(row) = index {
+            state.state = mask;
+            send(
+                self.list,
+                LVM_SETITEMSTATE,
+                row,
+                &state as *const _ as isize,
+            );
+            send(self.list, LVM_ENSUREVISIBLE, row, 0);
+        }
+    }
+    fn entry(&self) -> Option<Entry> {
+        let row = self.selected()?;
+        self.model.borrow().row(row).map(|v| v.data.clone())
+    }
+    fn issue(&self) -> Option<&'static str> {
+        let row = self.selected()?;
+        self.model.borrow().row(row)?.issue
+    }
+    fn update_model(&self, apply: impl FnOnce(&mut Catalog), keep: bool) {
+        let remember = if keep {
+            self.entry().map(|e| e.source)
+        } else {
+            None
+        };
+        apply(&mut self.model.borrow_mut());
+        self.synchronize(remember);
+    }
+    fn synchronize(&self, selected: Option<Source>) {
+        let (n, position, blank) = {
+            let m = self.model.borrow();
+            (
+                m.visible.len(),
+                selected.and_then(|s| {
+                    m.visible
+                        .iter()
+                        .position(|&idx| m.items[idx].data.source == s)
+                }),
+                m.query.is_empty(),
+            )
+        };
+        send(self.list, LVM_SETITEMCOUNT, n, 0);
+        self.select(position);
+        if position.is_none() && n > 0 {
+            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
+        }
+        show(self.list, n > 0);
+        show(self.button(CLEAR), !blank);
+        self.relayout();
+        self.actions();
+        for hwnd in &self.buttons {
+            invalidate(*hwnd);
+        }
+    }
+
+    fn query_changed(&self) {
+        let mut text = [0u16; 257];
+        let n = unsafe { GetWindowTextW(self.edit, text.as_mut_ptr(), text.len() as i32) };
+        let query = String::from_utf16_lossy(&text[..n.max(0) as usize]);
+        self.update_model(
+            |m| {
+                m.query = query;
+                m.rebuild()
+            },
+            false,
+        );
+    }
+    fn shortcut(&self, msg: &MSG) -> bool {
+        if msg.message != WM_KEYDOWN {
+            return false;
+        }
+        let vk = msg.wParam as u16;
+        let focus = unsafe { GetFocus() };
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        match vk {
+            VK_F if ctrl => {
+                unsafe {
+                    SetFocus(self.edit);
+                }
+                send(self.edit, EM_SETSEL, 0, -1);
+            }
+            VK_A if focus == self.edit && ctrl => {
+                send(self.edit, EM_SETSEL, 0, -1);
+            }
+            VK_F5 => self.handle_command(REFRESH),
+            VK_ESCAPE => {
+                self.handle_command(CLEAR);
+            }
+            VK_TAB => unsafe {
+                let next =
+                    GetNextDlgTabItem(self.hwnd, focus, (GetKeyState(VK_SHIFT as i32) < 0) as i32);
+                if !next.is_null() {
+                    SetFocus(next);
+                }
+            },
+            VK_RETURN | VK_DOWN if focus == self.edit => {
+                if !self.model.borrow().visible.is_empty() {
+                    unsafe {
+                        SetFocus(self.list);
+                    }
+                    self.select(Some(0));
+                }
+            }
+            VK_DELETE if focus == self.list => self.handle_command(UNINSTALL),
+            VK_RETURN if focus == self.list => self.handle_command(DETAILS),
+            VK_RETURN if self.buttons.contains(&focus) => {
+                send(focus, BM_CLICK, 0, 0);
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        unsafe {
+            if !self.logo.get().is_null() {
+                DestroyIcon(self.logo.get());
+            }
+            if self.rows.get() != 0 {
+                ImageList_Destroy(self.rows.get());
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn button_proc(
+    h: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if let Some(ui) = current() {
+            match msg {
+                WM_MOUSEMOVE if ui.hot.get() != id as u32 => {
+                    ui.hot.set(id as u32);
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: h,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut track);
+                    invalidate(h);
+                }
+                WM_MOUSELEAVE => {
+                    if ui.hot.get() == id as u32 {
+                        ui.hot.set(0);
+                    }
+                    invalidate(h);
+                }
+                WM_SETCURSOR if IsWindowEnabled(h) != 0 => {
+                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+        DefSubclassProc(h, msg, wp, lp)
+    }
+}
+
+unsafe fn copy_text(dst: *mut u16, cap: i32, text: &str) {
+    if dst.is_null() || cap <= 0 {
+        return;
+    }
+    let buf = unsafe { std::slice::from_raw_parts_mut(dst, cap as usize) };
+    let mut n = 0;
+    for ch in text.chars() {
+        if n + ch.len_utf16() >= buf.len() {
+            break;
+        }
+        n += ch.encode_utf16(&mut buf[n..]).len();
+    }
+    buf[n] = 0;
+}
+
+unsafe fn notification(ui: &Ui, lp: LPARAM) -> LRESULT {
+    if lp == 0 {
+        return 0;
+    }
+    // The common controls message defines the concrete NMHDR type and buffer lifetimes.
+    unsafe {
+        let hdr = &*(lp as *const NMHDR);
+        if hdr.hwndFrom != ui.list {
+            return 0;
+        }
+        match hdr.code {
+            NM_CUSTOMDRAW => {
+                let draw = &(*(lp as *const NMLVCUSTOMDRAW)).nmcd;
+                match draw.dwDrawStage {
+                    CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as isize,
+                    CDDS_ITEMPREPAINT => {
+                        ui.draw_row(draw);
+                        return CDRF_SKIPDEFAULT as isize;
+                    }
+                    _ => {}
+                }
+            }
+            LVN_GETDISPINFOW => {
+                let info = &mut (*(lp as *mut NMLVDISPINFOW)).item;
+                if info.mask & LVIF_TEXT != 0 {
+                    let model = ui.model.borrow();
+                    if let (Some(item), Some(&col)) = (
+                        model.row(info.iItem as usize),
+                        COLUMNS.get(info.iSubItem as usize),
+                    ) {
+                        copy_text(info.pszText, info.cchTextMax, item.field(col));
+                    }
+                }
+            }
+            LVN_GETINFOTIPW => {
+                let tip = &mut *(lp as *mut NMLVGETINFOTIPW);
+                if let Some(item) = ui.model.borrow().row(tip.iItem as usize) {
+                    let d = &item.data;
+                    copy_text(
+                        tip.pszText,
+                        tip.cchTextMax,
+                        &format!(
+                            "{}\n{}  ·  {}  ·  {}",
+                            d.name,
+                            catalog::known(&d.publisher),
+                            catalog::known(&d.version),
+                            d.scope()
+                        ),
+                    );
+                }
+            }
+            LVN_ITEMCHANGED | LVN_ODSTATECHANGED => ui.actions(),
+            NM_DBLCLK => {
+                let row = (*(lp as *const NMITEMACTIVATE)).iItem;
+                if row >= 0 && ui.selected() == Some(row as usize) {
+                    ui.handle_command(UNINSTALL);
+                }
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(ui) = current().filter(|u| u.hwnd == hwnd) else {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        };
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                ui.draw_background(dc);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_PRINTCLIENT => {
+                ui.draw_background(wp as HDC);
+                0
+            }
+            WM_ERASEBKGND => 1,
+            WM_CTLCOLOREDIT => {
+                SetTextColor(wp as HDC, TEXT);
+                SetBkColor(wp as HDC, WHITE);
+                GetStockObject(WHITE_BRUSH) as isize
+            }
+            WM_SIZE => {
+                if wp as u32 != SIZE_MINIMIZED {
+                    ui.relayout()
+                }
+                0
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lp as *mut MINMAXINFO);
+                let s = ui.scale.get();
+                info.ptMinTrackSize = POINT {
+                    x: s.px(748),
+                    y: s.px(420),
+                };
+                0
+            }
+            WM_DPICHANGED => {
+                ui.scale_controls(Scale((wp & 65535) as u32));
+                place(hwnd, *(lp as *const RECT));
+                ui.relayout();
+                ui.refresh();
+                0
+            }
+            WM_DRAWITEM if lp != 0 => {
+                let draw = &*(lp as *const DRAWITEMSTRUCT);
+                if draw.CtlType == ODT_BUTTON {
+                    ui.draw_button(draw);
+                    1
+                } else {
+                    0
+                }
+            }
+            WM_NOTIFY => notification(&ui, lp),
+            WM_COMMAND => {
+                let id = (wp & 65535) as u32;
+                let notification = (wp >> 16) as u32;
+                if id == EDIT {
+                    match notification {
+                        EN_CHANGE => ui.query_changed(),
+                        EN_KILLFOCUS | EN_SETFOCUS => invalidate(hwnd),
+                        _ => {}
+                    }
+                } else if notification == BN_CLICKED {
+                    ui.handle_command(id);
+                }
+                0
+            }
+            WM_CONTEXTMENU if wp as HWND == ui.list => {
+                ui.context_menu(lp);
+                0
+            }
+            DATA_READY => {
+                ui.dispatch();
+                0
+            }
+            WM_TIMER if wp == 7 => {
+                KillTimer(hwnd, 7);
+                ui.refresh();
+                0
+            }
+            WM_DESTROY => {
+                ui.generation.fetch_add(1, Ordering::Relaxed);
+                CURRENT.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// A no-write health check for a single-file build. No user-supplied command can be run.
+pub fn check() -> Result<(), String> {
+    let ui = Ui::new()?;
+    let snapshot = registry::enumerate();
+    let result = if snapshot.items.is_empty() && snapshot.skipped > 0 {
+        Err("无法访问卸载记录".to_owned())
+    } else {
+        ui.update_model(|m| m.replace(snapshot.items), false);
+        let count = send(ui.list, LVM_GETITEMCOUNT, 0, 0);
+        if ui.logo.get().is_null()
+            || ui.rows.get() == 0
+            || count as usize != ui.model.borrow().visible.len()
+            || ui.selected().is_some()
+        {
+            Err("窗口资源或软件列表初始化失败".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+    result
+}
+
+pub fn run() -> Result<(), String> {
+    let ui = Ui::new()?;
+    ui.refresh();
+    unsafe {
+        ShowWindow(ui.hwnd, SW_SHOWNORMAL);
+        UpdateWindow(ui.hwnd);
+        let mut msg = MSG::default();
+        loop {
+            match GetMessageW(&mut msg, null_mut(), 0, 0) {
+                -1 => return Err(std::io::Error::last_os_error().to_string()),
+                0 => break,
+                _ => {
+                    if !ui.shortcut(&msg) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
