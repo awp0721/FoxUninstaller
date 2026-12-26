@@ -1,4 +1,4 @@
-//! Bounded, cancellable logical size of a single verified installation directory.
+//! Bounded, cancellable logical size of one verified directory.
 use super::{Stamp, files, is_isolated};
 use std::{
     fs::{self, ReadDir},
@@ -47,11 +47,34 @@ pub(super) fn measure(
     expected: &Stamp,
     cancelled: &impl Fn() -> bool,
 ) -> Option<Estimate> {
-    if cancelled()
-        || !crate::command::local_drive(path)
-        || path.components().count() < 3
-        || path.file_name()?.to_str().is_some_and(is_isolated)
-    {
+    if path.file_name()?.to_str().is_some_and(is_isolated) {
+        return None;
+    }
+    walk(path, expected, cancelled)
+}
+
+// Only a journal record can name an isolated root. Its revision may have
+// changed since the move, but its original directory identity must match.
+pub(super) fn measure_isolation(
+    record: &super::Record,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Estimate> {
+    let super::Target::Folder(original) = &record.target else {
+        return None;
+    };
+    if cancelled() || !is_isolated(record.id()) {
+        return None;
+    }
+    let path = original.with_file_name(record.id());
+    let stamp = files::inspect(&path).ok()?;
+    if stamp.identity != record.stamp.identity {
+        return None;
+    }
+    walk(&path, &stamp, cancelled)
+}
+
+fn walk(path: &Path, expected: &Stamp, cancelled: &impl Fn() -> bool) -> Option<Estimate> {
+    if cancelled() || !crate::command::local_drive(path) || path.components().count() < 3 {
         return None;
     }
     let start = Instant::now();

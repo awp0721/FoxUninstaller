@@ -80,12 +80,38 @@ const COMPARE: u32 = 137;
 const CLEAR_COMPARISON: u32 = 138;
 const RECEIPTS: u32 = 139;
 const CLEAR_RECEIPTS: u32 = 140;
+const LOOKUP: u32 = 141;
+const LOOKUP_PATH: u32 = 142;
 const FIRST_COL: u32 = 120;
 const LAST_COL: u32 = 124;
 const DATA_READY: u32 = WM_APP + 1;
-const BUTTONS: [u32; 24] = [
-    REFRESH, MENU, CLEAR, ALL, USER, MACHINE, FOLDER, UNINSTALL, 120, 121, 122, 123, 124, DETAILS,
-    SCAN, FORCE, RECOVER, THEME, SELECT_ALL, PATHS, HIDE_PATHS, KEEP_PATH, COMPARE, RECEIPTS,
+const BUTTONS: [u32; 26] = [
+    REFRESH,
+    MENU,
+    CLEAR,
+    ALL,
+    USER,
+    MACHINE,
+    FOLDER,
+    UNINSTALL,
+    120,
+    121,
+    122,
+    123,
+    124,
+    DETAILS,
+    SCAN,
+    FORCE,
+    RECOVER,
+    THEME,
+    SELECT_ALL,
+    PATHS,
+    HIDE_PATHS,
+    KEEP_PATH,
+    COMPARE,
+    RECEIPTS,
+    LOOKUP,
+    LOOKUP_PATH,
 ];
 const CLASS: *const u16 = w!("FoxUninstaller.Window.1");
 
@@ -101,6 +127,8 @@ fn button_label(id: u32) -> &'static str {
         REFRESH => "刷新",
         COMPARE => "安装对比",
         RECEIPTS => "卸载回执",
+        LOOKUP => "路径反查",
+        LOOKUP_PATH => "反查此项",
         MENU => "更多选项",
         CLEAR => "清空搜索",
         ALL | USER | MACHINE => scope_label(id).1,
@@ -156,6 +184,7 @@ struct Ui {
     history: receipts::Store,
     icons: RefCell<Vec<Option<native::Icon>>>,
     scanning: Cell<bool>,
+    skipped: Cell<usize>,
     running: Cell<bool>,
     confirming: Cell<bool>,
     applying: Cell<bool>,
@@ -250,7 +279,7 @@ fn create_frame() -> Result<HWND, String> {
             s.px(720).min(h - s.px(36)).max(350),
         );
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_ACCEPTFILES,
             CLASS,
             w!("Fox Uninstaller · 卸载狐"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -330,6 +359,7 @@ impl Ui {
             history: receipts::Store::default(),
             icons: RefCell::default(),
             scanning: Cell::default(),
+            skipped: Cell::default(),
             running: Cell::default(),
             confirming: Cell::default(),
             applying: Cell::default(),
@@ -353,9 +383,17 @@ impl Ui {
             SetWindowSubclass(list, Some(list_proc), LIST as usize, 0);
             SetWindowSubclass(edit, Some(search_proc), EDIT as usize, 0);
         }
-        send(edit, EM_SETLIMITTEXT, 256, 0);
+        // The extra unit lets the lookup reject an overlong paste instead of
+        // looking up a silently truncated path.
+        send(
+            edit,
+            EM_SETLIMITTEXT,
+            cleanup::lookup::MAX_PATH_UNITS + 1,
+            0,
+        );
         show(ui.button(CLEAR), false);
         show(ui.button(KEEP_PATH), false);
+        show(ui.button(LOOKUP_PATH), false);
         show(list, false);
         send(list, CCM_SETUNICODEFORMAT, 1, 0);
         let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
@@ -416,7 +454,7 @@ impl Ui {
         let l = Layout::new(s, r.right, r.bottom, self.sidebar.visible());
         self.layout.set(l);
         for (i, &hwnd) in self.buttons.iter().enumerate() {
-            if BUTTONS[i] == KEEP_PATH {
+            if matches!(BUTTONS[i], KEEP_PATH | LOOKUP_PATH) {
                 continue; // Positioned with the selected path in layout_paths.
             }
             place(hwnd, l.buttons[i]);
@@ -592,7 +630,7 @@ impl Ui {
     }
 
     fn query_changed(&self) {
-        let mut text = [0u16; 257];
+        let mut text = vec![0u16; unsafe { GetWindowTextLengthW(self.edit) }.max(0) as usize + 1];
         let n = unsafe { GetWindowTextW(self.edit, text.as_mut_ptr(), text.len() as i32) };
         let query = String::from_utf16_lossy(&text[..n.max(0) as usize]);
         self.update_model(
@@ -623,6 +661,7 @@ impl Ui {
             VK_I if ctrl => self.handle_command(PATHS),
             VK_D if ctrl => self.handle_command(COMPARE),
             VK_H if ctrl => self.handle_command(RECEIPTS),
+            VK_L if ctrl => self.handle_command(LOOKUP),
             VK_A if focus == self.list && ctrl => self.select_all(false),
             VK_SPACE if focus == self.list => {
                 let row = send(
@@ -646,6 +685,11 @@ impl Ui {
                     SetFocus(next);
                 }
             },
+            VK_RETURN
+                if focus == self.edit && Self::looks_like_path(&self.model.borrow().query) =>
+            {
+                self.handle_command(LOOKUP);
+            }
             VK_RETURN | VK_DOWN if focus == self.edit => {
                 if !self.model.borrow().visible.is_empty() {
                     unsafe {
@@ -686,7 +730,7 @@ unsafe extern "system" fn search_proc(
     msg: u32,
     wp: WPARAM,
     lp: LPARAM,
-    _: usize,
+    id: usize,
     _: usize,
 ) -> LRESULT {
     unsafe {
@@ -694,19 +738,24 @@ unsafe extern "system" fn search_proc(
         if theme::dark()
             && matches!(msg, WM_PAINT | WM_PRINTCLIENT | WM_PRINT)
             && GetWindowTextLengthW(h) == 0
-            && let Some(ui) = current()
         {
             let own = msg == WM_PAINT;
             let dc = if own { GetDC(h) } else { wp as HDC };
             if !dc.is_null() {
                 let mut area = client(h);
                 send(h, EM_GETRECT, 0, &mut area as *mut _ as isize);
-                area.left += ui.scale.get().px(1);
+                // A lookup window can be on another monitor. Use the actual
+                // edit control's DPI and font, not the main window's.
+                area.left += Scale(GetDpiForWindow(h).max(96)).px(1);
                 let canvas = Canvas::new(dc);
-                canvas.text(
-                    "搜索名称、发布者或版本",
+                canvas.text_with_font(
+                    if id == EDIT as usize {
+                        "搜索名称、发布者或版本"
+                    } else {
+                        "粘贴完整路径，或把文件拖到这里"
+                    },
                     area,
-                    &ui.fonts.borrow().body,
+                    send(h, WM_GETFONT, 0, 0) as HFONT,
                     MUTED,
                     DT_LEFT,
                 );
@@ -959,6 +1008,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_CONTEXTMENU if wp as HWND == ui.list => {
                 ui.context_menu(lp);
+                0
+            }
+            WM_DROPFILES => {
+                let path = review::dropped_path(wp);
+                if ui.idle() && IsWindowEnabled(hwnd) != 0 {
+                    ui.open_lookup(Some(path));
+                }
                 0
             }
             DATA_READY => {

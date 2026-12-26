@@ -13,13 +13,13 @@ impl Row {
 
 impl Dialog {
     pub(super) fn has_targets(&self) -> bool {
-        self.rows.iter().any(|row| row.locatable)
+        self.rows.borrow().iter().any(|row| row.locatable)
     }
 
     pub(super) fn change_target(&self) -> Option<usize> {
         self.view.link_label()?;
         let index = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
-        self.rows.get(index)?.locatable.then_some(index)
+        self.rows.borrow().get(index)?.locatable.then_some(index)
     }
 
     fn change_panes(&self, r: RECT) -> (RECT, RECT) {
@@ -52,22 +52,36 @@ impl Dialog {
         let y = r.bottom - p(54);
         let left = x - p(126);
         place(self.get(LOCATE), rect(left, y, p(126), p(35)));
-        let record = if self.has_targets() {
+        if self.view == View::Lookup {
+            self.layout_query(r);
+        }
+        let record = if self.view == View::Lookup || self.has_targets() {
             left - p(126)
         } else {
             x - p(116)
         };
         place(self.get(ACCEPT), rect(record, y, p(116), p(35)));
+        if self.view == View::Lookup {
+            place(self.get(MEASURE), rect(record, y, p(116), p(35)));
+        }
     }
 
     // Draw from the right so long application names do not hide the type of change.
     fn change_badge(&self, c: &Canvas, f: &Fonts, kind: &str, area: RECT) -> i32 {
         let p = |n| self.scale.get().px(n);
         let (bg, ink) = match kind {
-            "新增" | "常规卸载" => (rgb(0xe2f4f1), rgb(0x236c62)),
-            "版本变化" | "批量卸载" => (rgb(0xeae8fa), rgb(0x6155a3)),
-            "信息变化" | "重新扫描" => (rgb(0xe9f0ff), rgb(0x345da8)),
-            "已移除" | "强制隔离" => (rgb(0xfcede6), rgb(0xb33b2c)),
+            "新增" | "常规卸载" | "文件引用" | "安装位置" | "已核验" => {
+                (rgb(0xe2f4f1), rgb(0x236c62))
+            }
+            "版本变化" | "批量卸载" | "包含登记" | "卸载回执" => {
+                (rgb(0xeae8fa), rgb(0x6155a3))
+            }
+            "信息变化" | "重新扫描" | "目录内" | "同目录" => {
+                (rgb(0xe9f0ff), rgb(0x345da8))
+            }
+            "已移除" | "强制隔离" | "同名线索" | "需核对" => {
+                (rgb(0xfcede6), rgb(0xb33b2c))
+            }
             _ => (rgb(0xe9edf4), rgb(0x4a587a)),
         };
         let width = (c.width(kind, &f.small) + p(16)).clamp(p(42), p(78));
@@ -88,7 +102,7 @@ impl Dialog {
         c.round(list, p(6), WHITE, LINE);
         c.round(detail, p(12), PALE, LINE);
         let index = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
-        if let Some(row) = self.rows.get(index) {
+        if let Some(row) = self.rows.borrow().get(index) {
             let mut x = r.right - p(22);
             for &(name, count) in row.metrics.iter().rev() {
                 let text = format!("{name}  {count}");
@@ -117,7 +131,17 @@ impl Dialog {
             c.text(&row.title, header, &f.bold, TEXT, DT_LEFT);
         }
         let receipt = matches!(self.view, View::Receipts(_));
-        let hint = if receipt && self.change_target().is_some() {
+        let hint = if self.is_isolation() {
+            "只查看此项，不自动勾选"
+        } else if self.is_receipt_hit() {
+            "回执仅反映当时的处理结果"
+        } else if self.view == View::Lookup {
+            if self.change_target().is_some() {
+                "预检不会启动卸载器"
+            } else {
+                "仅读取线索，不改动文件"
+            }
+        } else if receipt && self.change_target().is_some() {
             "仅显示本次隔离项，恢复需确认"
         } else if receipt {
             "本次没有可关联的隔离项"

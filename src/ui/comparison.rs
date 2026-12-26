@@ -5,7 +5,7 @@ use compare::{App, Kind, Report};
 use std::collections::HashMap;
 use windows_sys::Win32::System::Registry::KEY_WOW64_32KEY;
 
-fn field(s: &str) -> String {
+pub(super) fn field(s: &str) -> String {
     catalog::known(s).replace(
         |c: char| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'),
         " ",
@@ -257,7 +257,7 @@ impl Ui {
         }
     }
 
-    fn locate_app(&self, source: &Source) {
+    pub(super) fn locate_app(&self, source: &Source) {
         let index = self
             .model
             .borrow()
@@ -265,7 +265,7 @@ impl Ui {
             .iter()
             .position(|item| &item.data.source == source && !item.data.component);
         let Some(index) = index else {
-            self.note("软件列表已变化，请重新对比".into());
+            self.note("软件列表已变化，请按 F5 刷新后重试".into());
             return;
         };
         let row = || self.model.borrow().visible.iter().position(|&i| i == index);

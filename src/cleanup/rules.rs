@@ -284,7 +284,7 @@ pub(super) fn lower(path: &Path) -> String {
 pub(super) fn reference_path(path: &Path) -> String {
     lower(&path.components().collect::<PathBuf>())
 }
-fn below(base: &str, path: &str) -> bool {
+pub(super) fn below(base: &str, path: &str) -> bool {
     path == base || path.strip_prefix(base).is_some_and(|s| s.starts_with('\\'))
 }
 

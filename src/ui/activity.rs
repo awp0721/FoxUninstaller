@@ -8,9 +8,10 @@ use std::{fmt::Write, io};
 pub(super) enum Message {
     Open {
         book: Book,
-        recovery: bool,
+        page: Page,
         refresh: bool,
     },
+    Changed(&'static str),
     Finished {
         result: io::Result<cleanup::Report>,
         purge: bool,
@@ -19,9 +20,16 @@ pub(super) enum Message {
     Cleared(io::Result<()>),
 }
 
-enum Page {
+pub(super) enum Page {
     Receipts(usize),
-    Recovery(Option<usize>),
+    Recovery(Subset),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Subset {
+    All,
+    Receipt(usize),
+    Folder(usize),
 }
 
 pub(super) struct Book {
@@ -67,12 +75,28 @@ impl Book {
         }
     }
 
-    fn recovery_indices(&self, filter: Option<usize>) -> Vec<usize> {
+    fn recovery_indices(&self, filter: Subset) -> Vec<usize> {
         self.links
             .iter()
             .enumerate()
-            .filter_map(|(i, link)| (filter.is_none() || *link == filter).then_some(i))
+            .filter_map(|(i, link)| match filter {
+                Subset::All => Some(i),
+                Subset::Receipt(index) => (*link == Some(index)).then_some(i),
+                Subset::Folder(index) => (i == index).then_some(i),
+            })
             .collect()
+    }
+
+    fn receipt_index(&self, expected: &Receipt) -> Option<usize> {
+        // The history can be reordered, cleared or updated by another copy
+        // between lookup and navigation. Never reuse a stale row number.
+        let mut matches = self
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| *r == expected);
+        let (i, _) = matches.next()?;
+        matches.next().is_none().then_some(i)
     }
 
     fn receipt_rows(&self) -> Vec<review::Row> {
@@ -178,6 +202,50 @@ fn event(message: Message) -> Event {
 }
 
 #[cfg(test)]
+#[test]
+fn receipt_lookup_rechecks_content_after_reorder_update_or_clear() {
+    let expected = Receipt::new(receipts::Kind::Single, "Harbor Mail", 1);
+    let mut other = expected.clone();
+    other.lines.push(receipts::Line {
+        label: "关联目录   ·   Harbor Mail".into(),
+        state: State::Restored,
+        detail: r"D:\Apps\Harbor Mail".into(),
+        link: None,
+    });
+    let mut book = Book {
+        history: vec![other, expected.clone()],
+        records: Vec::new(),
+        links: Vec::new(),
+        skipped: 0,
+        warnings: Vec::new(),
+    };
+    assert_eq!(book.receipt_index(&expected), Some(1));
+    book.history.reverse();
+    assert_eq!(book.receipt_index(&expected), Some(0));
+    book.history.push(expected.clone());
+    assert_eq!(book.receipt_index(&expected), None);
+    book.history.clear();
+    assert_eq!(book.receipt_index(&expected), None);
+}
+
+#[cfg(test)]
+#[test]
+fn folder_lookup_limits_recovery_without_losing_the_rest_of_a_receipt() {
+    let book = Book {
+        history: Vec::new(),
+        records: Vec::new(),
+        links: vec![Some(0), None, Some(1), Some(0)],
+        skipped: 0,
+        warnings: Vec::new(),
+    };
+    assert_eq!(book.recovery_indices(Subset::All), [0, 1, 2, 3]);
+    assert_eq!(book.recovery_indices(Subset::Folder(1)), [1]);
+    assert_eq!(book.recovery_indices(Subset::Folder(3)), [3]);
+    assert_eq!(book.recovery_indices(Subset::Receipt(0)), [0, 3]);
+    assert!(book.recovery_indices(Subset::Folder(4)).is_empty());
+}
+
+#[cfg(test)]
 pub(super) fn sample_receipts() -> (String, Vec<review::Row>) {
     use catalog::fixture;
     use receipts::{Kind, Line};
@@ -233,7 +301,7 @@ pub(super) fn sample_receipts() -> (String, Vec<review::Row>) {
 pub(super) fn record(store: &Store, receipt: Receipt) -> Event {
     event(Message::Open {
         book: Book::load(store, Some(receipt), false),
-        recovery: false,
+        page: Page::Receipts(0),
         refresh: true,
     })
 }
@@ -256,7 +324,51 @@ impl Ui {
         self.work(text, false, move || {
             event(Message::Open {
                 book: Book::load(&store, None, recovery),
-                recovery,
+                page: if recovery {
+                    Page::Recovery(Subset::All)
+                } else {
+                    Page::Receipts(0)
+                },
+                refresh: false,
+            })
+        });
+    }
+
+    pub(super) fn open_recorded_receipt(&self, expected: Arc<Receipt>) {
+        let store = self.history.clone();
+        self.work("正在重新核对卸载回执…", false, move || {
+            let book = Book::load(&store, None, false);
+            let Some(i) = book.receipt_index(&expected) else {
+                return event(Message::Changed(
+                    "无法唯一确认原来的回执。请重新反查，或按 Ctrl + H 查看当前回执。",
+                ));
+            };
+            event(Message::Open {
+                book,
+                page: Page::Receipts(i),
+                refresh: false,
+            })
+        });
+    }
+
+    pub(super) fn open_isolation(&self, expected: cleanup::Record) {
+        let store = self.history.clone();
+        self.work("正在重新核对隔离项…", false, move || {
+            let book = Book::load(&store, None, true);
+            // Lookup can select an index only. Keep the complete book so a
+            // linked receipt can still account for its other isolation items.
+            let Some(i) = book
+                .records
+                .iter()
+                .position(|r| *r == expected && r.is_live_folder())
+            else {
+                return event(Message::Changed(
+                    "无法再次确认该文件夹和恢复清单。请重新反查，或打开恢复中心检查。",
+                ));
+            };
+            event(Message::Open {
+                book,
+                page: Page::Recovery(Subset::Folder(i)),
                 refresh: false,
             })
         });
@@ -280,24 +392,18 @@ impl Ui {
         match message {
             Message::Open {
                 book,
-                recovery,
+                page,
                 refresh,
             } => {
                 if !book.warnings.is_empty() {
                     native::notice(self.hwnd, "本地记录提示", &book.warnings.join("\n\n"), true);
                 }
-                self.browse(
-                    &book,
-                    if recovery {
-                        Page::Recovery(None)
-                    } else {
-                        Page::Receipts(0)
-                    },
-                );
+                self.browse(&book, page);
                 if refresh && self.idle() {
                     self.refresh();
                 }
             }
+            Message::Changed(why) => native::notice(self.hwnd, "本地记录已变化", why, true),
             Message::Cleared(Ok(())) => self.note("已清除卸载回执，恢复中心保持不变".into()),
             Message::Cleared(Err(e)) => {
                 native::notice(self.hwnd, "无法清除卸载回执", &e.to_string(), true)
@@ -357,7 +463,7 @@ impl Ui {
                     ) else {
                         return;
                     };
-                    Page::Recovery(Some(i))
+                    Page::Recovery(Subset::Receipt(i))
                 }
                 Page::Recovery(filter) => {
                     let indices = book.recovery_indices(filter);
@@ -375,14 +481,14 @@ impl Ui {
                         );
                         return;
                     }
-                    let title = if let Some(i) = filter {
-                        format!(
+                    let title = match filter {
+                        Subset::Receipt(i) => format!(
                             "恢复中心   ·   本次隔离 {} 项   ·   {}",
                             indices.len(),
                             book.history[i].title
-                        )
-                    } else {
-                        format!("恢复中心   ·   {} 项", indices.len())
+                        ),
+                        Subset::Folder(_) => "恢复中心   ·   路径反查   ·   1 项".into(),
+                        Subset::All => format!("恢复中心   ·   {} 项", indices.len()),
                     };
                     let hint = format!(
                         "隔离项仍占用原磁盘空间。恢复不会覆盖同名文件。永久清理后无法撤销。{skipped}"
@@ -391,7 +497,7 @@ impl Ui {
                         .iter()
                         .map(|&i| {
                             let r = &book.records[i];
-                            review::Row::recovery(r.title(), r.detail(), book.links[i].is_some())
+                            review::Row::recovery_item(r, book.links[i].is_some())
                         })
                         .collect();
                     let Some(choice) = self.review(&title, &hint, rows, Some("恢复所选"), true)

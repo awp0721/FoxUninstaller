@@ -4,7 +4,8 @@ param(
     [string]$Path = (Join-Path $PSScriptRoot '..\dist\FoxUninstaller.exe'),
     [switch]$TestUpdates,
     [switch]$TestComparison,
-    [switch]$TestReceipts
+    [switch]$TestReceipts,
+    [switch]$TestLookup
 )
 $ErrorActionPreference='Stop'
 if (-not ('FoxLaunchCheck' -as [type])) {
@@ -18,6 +19,8 @@ public static class FoxLaunchCheck {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
     [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", ExactSpelling=true, CharSet=CharSet.Unicode)]
     private static extern IntPtr Send(IntPtr h, uint msg, UIntPtr wp, string lp, uint flags, uint timeout, out UIntPtr result);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", ExactSpelling=true, CharSet=CharSet.Unicode)]
+    private static extern IntPtr ReadText(IntPtr h, uint msg, UIntPtr wp, System.Text.StringBuilder lp, uint flags, uint timeout, out UIntPtr result);
     private static int Message(IntPtr h, uint msg, string value) {
         UIntPtr result;
         if (h == IntPtr.Zero || Send(h, msg, UIntPtr.Zero, value, 2, 4000, out result) == IntPtr.Zero)
@@ -43,9 +46,33 @@ public static class FoxLaunchCheck {
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr h, uint msg, UIntPtr wp, IntPtr lp);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder text, int count);
+    private static void CheckLookup(IntPtr d, IntPtr body, string title) {
+        var input = GetDlgItem(d, 308);
+        var search = GetDlgItem(d, 309);
+        if (!title.StartsWith("\u8def\u5f84\u53cd\u67e5") || !IsWindowVisible(input) ||
+            !IsWindowVisible(search) || IsWindowVisible(GetDlgItem(d, 305)))
+            throw new Exception("Unexpected path lookup controls.");
+        string path = @"C:\FoxLookup-" + Guid.NewGuid().ToString("N") + @"\sample.exe";
+        Query(input, path);
+        if (!IsWindowEnabled(search) || !PostMessageW(d, 0x111, new UIntPtr(309u), search))
+            throw new Exception("Cannot start the read-only lookup.");
+        var text = new System.Text.StringBuilder(4096);
+        for (int i = 0; i < 200; i++) {
+            System.Threading.Thread.Sleep(50);
+            UIntPtr count;
+            if (ReadText(body, 0xD, new UIntPtr((uint)text.Capacity), text, 2, 4000, out count) == IntPtr.Zero)
+                throw new Exception("Cannot read the path lookup result.");
+            if (!text.ToString().Contains(path)) continue;
+            if (IsWindowEnabled(GetDlgItem(d, 304)) || IsWindowEnabled(GetDlgItem(d, 307)) ||
+                IsWindowVisible(GetDlgItem(d, 310)))
+                throw new Exception("A missing path exposed an unexpected action.");
+            return;
+        }
+        throw new Exception("No result for the test path.");
+    }
     public static string ReadReviewDialog(IntPtr main, uint pid, uint command) {
-        // CHECK_UPDATE, CHANGELOG, COMPARE or RECEIPTS. Never activate a dialog action.
-        if (command != 134u && command != 135u && command != 137u && command != 139u)
+        // CHECK_UPDATE, CHANGELOG, COMPARE, RECEIPTS or LOOKUP. No destructive commands.
+        if (command != 134u && command != 135u && command != 137u && command != 139u && command != 141u)
             throw new ArgumentOutOfRangeException("command");
         uint owner;
         if (GetWindowThreadProcessId(main, out owner) == 0 || owner != pid ||
@@ -63,8 +90,10 @@ public static class FoxLaunchCheck {
             try {
                 var title = new System.Text.StringBuilder(256);
                 GetWindowTextW(d, title, title.Capacity);
+                if (command == 141u) CheckLookup(d, body, title.ToString());
                 int n = Message(list, 0x18B, null); // LB_GETCOUNT
                 if (n < 1 || Message(body, 0xE, null) < 1 ||
+                    (command == 141u && n != 1) ||
                     title.ToString().StartsWith("\u65e0\u6cd5") ||
                     (command == 135u && IsWindowVisible(GetDlgItem(d, 304))) ||
                     (command == 139u && (!title.ToString().StartsWith("\u5378\u8f7d\u56de\u6267") ||
@@ -111,6 +140,7 @@ try {
     } while ($watch.Elapsed.TotalSeconds -lt 45)
     if ($main -eq [IntPtr]::Zero) {throw 'No ready Fox window was found.'}
     $before=[FoxLaunchCheck]::Count($list)
+    $ready=$watch.ElapsedMilliseconds
     if ($before -gt 0 -and -not [FoxLaunchCheck]::IsWindowVisible($list)) {throw 'List is not visible.'}
     [FoxLaunchCheck]::Query($search, [Guid]::NewGuid().ToString('N'))
     if ([FoxLaunchCheck]::Count($list) -ne 0) {throw 'Search did not filter the list.'}
@@ -119,7 +149,7 @@ try {
     if ([FoxLaunchCheck]::Count($list) -ne $before -or -not [FoxLaunchCheck]::IsWindowVisible($main)) {
         throw 'The list or main window was not restored.'
     }
-    Write-Output "Normal launch and search passed. $before visible rows after clearing search. Uptime $($watch.ElapsedMilliseconds) ms."
+    Write-Output "Normal launch and search passed. Ready by $ready ms. $before visible rows after clearing search."
     if ($TestReceipts) {
         $lastPage = [FoxLaunchCheck]::ScrollAndReturn($list,$before)
         Write-Output "List scroll passed. Last page index $lastPage, returned to the first row."
@@ -127,6 +157,10 @@ try {
     }
     if ($TestComparison) {
         [FoxLaunchCheck]::ReadReviewDialog($main,$process.Id,137)
+    }
+    if ($TestLookup) {
+        [FoxLaunchCheck]::ReadReviewDialog($main,$process.Id,141)
+        if ([FoxLaunchCheck]::Count($list) -ne $before) {throw 'Lookup changed the visible app list.'}
     }
     if ($TestUpdates) {
         [FoxLaunchCheck]::ReadReviewDialog($main,$process.Id,134)

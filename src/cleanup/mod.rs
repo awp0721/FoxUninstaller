@@ -4,6 +4,7 @@ mod estimate;
 mod files;
 mod keep;
 mod keys;
+pub(crate) mod lookup;
 mod preview;
 mod rules;
 mod shared;

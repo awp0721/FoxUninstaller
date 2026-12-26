@@ -143,6 +143,7 @@ impl Ui {
             show(side.list.get(), false);
             show(side.text.get(), false);
             show(self.button(KEEP_PATH), false);
+            show(self.button(LOOKUP_PATH), false);
             send(side.list.get(), LB_RESETCONTENT, 0, 0);
         }
         if old.is_some() != next.is_some() {
@@ -355,6 +356,19 @@ impl Ui {
             send(side.text.get(), EM_SETSEL, 0, 0);
         }
         self.update_keep_button();
+        show(self.button(LOOKUP_PATH), self.selected_folder().is_some());
+        self.invalidate_panel();
+    }
+
+    pub(super) fn selected_folder(&self) -> Option<String> {
+        let side = &self.sidebar;
+        if !side.visible() || side.list.get().is_null() || side.error.get().is_some() {
+            return None;
+        }
+        let row = send(side.list.get(), LB_GETCURSEL, 0, 0) as usize;
+        let paths = side.paths.borrow();
+        let path = &paths.as_ref()?.paths.get(row)?.path;
+        command::local_path(path).map(|_| path.clone())
     }
 
     pub(super) fn selected_policy(&self) -> Option<cleanup::PathPolicy> {
@@ -372,6 +386,7 @@ struct PanelLayout {
     list: RECT,
     text: RECT,
     keep: RECT,
+    lookup: RECT,
     dense: bool,
     row: i32,
 }
@@ -403,11 +418,13 @@ impl PanelLayout {
             px(96),
             px(25),
         );
+        let lookup = rect(keep.left - px(80), keep.top, px(73), px(25));
         Self {
             top,
             list,
             text,
             keep,
+            lookup,
             dense,
             row: px(if dense { 61 } else { 76 }),
         }
@@ -433,6 +450,7 @@ impl Ui {
             place(side.list.get(), area.list);
             place(side.text.get(), area.text);
             place(self.button(KEEP_PATH), area.keep);
+            place(self.button(LOOKUP_PATH), area.lookup);
             let list = side.list.get();
             let active = send(list, LB_GETCURSEL, 0, 0);
             let top = send(list, LB_GETTOPINDEX, 0, 0);
@@ -444,6 +462,10 @@ impl Ui {
         show(side.list.get(), visible);
         show(side.text.get(), visible);
         show(self.button(KEEP_PATH), visible);
+        show(
+            self.button(LOOKUP_PATH),
+            visible && self.selected_folder().is_some(),
+        );
     }
 
     pub(super) fn draw_preview(&self, c: &Canvas, f: &Fonts) {
@@ -575,9 +597,18 @@ impl Ui {
                 PALE,
             );
             c.fill(rect(panel.left, area.list.bottom, width, 1), LINE);
+            let end = if self.selected_folder().is_some() {
+                area.lookup.left
+            } else {
+                area.keep.left
+            };
             c.text(
-                "完整路径  ·  可复制",
-                rect(x, area.keep.top, area.keep.left - x - px(4), px(25)),
+                if end - x < px(125) {
+                    "完整路径"
+                } else {
+                    "完整路径  ·  可复制"
+                },
+                rect(x, area.keep.top, end - x - px(4), px(25)),
                 &f.small,
                 SOFT,
                 DT_LEFT,

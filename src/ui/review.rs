@@ -2,7 +2,10 @@
 //! Checking a row is separate from focusing it. Enter on the list never confirms a change.
 use super::*;
 mod changes;
+mod lookup;
 mod releases;
+pub(super) use lookup::dropped_path;
+use lookup::{INPUT, LOOKUP_READY, MEASURE, SEARCH};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum View {
@@ -10,15 +13,16 @@ enum View {
     Recovery,
     Releases,
     Changes,
+    Lookup,
     Receipts(usize),
 }
 impl View {
     fn split(self) -> bool {
-        matches!(self, Self::Changes | Self::Receipts(_))
+        matches!(self, Self::Changes | Self::Lookup | Self::Receipts(_))
     }
     fn link_label(self) -> Option<&'static str> {
         match self {
-            Self::Changes => Some("在列表中定位"),
+            Self::Changes | Self::Lookup => Some("在列表中定位"),
             Self::Receipts(_) => Some("打开恢复中心"),
             Self::Recovery => Some("查看回执"),
             _ => None,
@@ -46,6 +50,7 @@ pub struct Row {
     enabled: bool,
     checked: Cell<bool>,
     locatable: bool,
+    route: Option<lookup::Route>,
     metrics: Vec<(&'static str, usize)>,
 }
 impl Row {
@@ -56,6 +61,7 @@ impl Row {
             enabled: true,
             checked: Cell::new(selected),
             locatable: false,
+            route: None,
             metrics: Vec::new(),
         }
     }
@@ -66,6 +72,7 @@ impl Row {
             enabled: false,
             checked: Cell::new(false),
             locatable: false,
+            route: None,
             metrics: Vec::new(),
         }
     }
@@ -92,6 +99,14 @@ impl Row {
             ..Self::choice(title, detail, false)
         }
     }
+
+    pub fn recovery_item(record: &cleanup::Record, linked: bool) -> Self {
+        let mut row = Self::recovery(record.title(), record.detail(), linked);
+        if record.is_folder() {
+            row.route = Some(lookup::Route::Recovery(Box::new(record.clone())));
+        }
+        row
+    }
 }
 pub struct Choice {
     pub indices: Vec<usize>,
@@ -102,7 +117,8 @@ struct Dialog {
     hwnd: HWND,
     title: String,
     hint: String,
-    rows: Vec<Row>,
+    rows: RefCell<Vec<Row>>,
+    lookup: Option<lookup::Panel>,
     primary: Option<String>,
     view: View,
     scale: Cell<Scale>,
@@ -156,7 +172,7 @@ impl Dialog {
                 } else {
                     r
                 };
-            let (width, height) = if matches!(view, View::Receipts(_)) {
+            let (width, height) = if matches!(view, View::Receipts(_) | View::Lookup) {
                 (878, 650)
             } else {
                 (770, 588)
@@ -196,11 +212,19 @@ impl Dialog {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
+        let lookup = match view {
+            View::Lookup => Some(lookup::Panel::new(Some(ui))),
+            View::Recovery if rows.iter().any(|r| r.route.is_some()) => {
+                Some(lookup::Panel::new(None))
+            }
+            _ => None,
+        };
         let dialog = Box::new(Self {
             hwnd,
             title: title.into(),
             hint: hint.into(),
-            rows,
+            rows: RefCell::new(rows),
+            lookup,
             primary: primary.map(str::to_owned),
             view,
             scale: Cell::new(s),
@@ -211,8 +235,20 @@ impl Dialog {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*dialog as *const Self) as isize);
         }
         theme::title(hwnd);
-        for id in IDS.into_iter().chain(view.link_label().map(|_| LOCATE)) {
+        let extra = (view == View::Lookup)
+            .then_some([INPUT, SEARCH])
+            .into_iter()
+            .flatten();
+        for id in IDS
+            .into_iter()
+            .chain(view.link_label().map(|_| LOCATE))
+            .chain(extra)
+            .chain(dialog.lookup.as_ref().map(|_| MEASURE))
+        {
             let (class, flags, label) = match id {
+                INPUT => (WC_EDITW, ES_AUTOHSCROLL as u32, ""),
+                SEARCH => (WC_BUTTONW, BS_OWNERDRAW as u32, "反查"),
+                MEASURE => (WC_BUTTONW, BS_OWNERDRAW as u32, "估算占用"),
                 ROWS => (
                     WC_LISTBOXW,
                     WS_VSCROLL
@@ -262,25 +298,39 @@ impl Dialog {
             if control.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            if matches!(id, ROWS | INFO) {
+            if matches!(id, ROWS | INFO | INPUT) {
                 theme::controls(control)
             }
+        }
+        if view == View::Lookup {
+            dialog.prepare_lookup();
+        }
+        if dialog.lookup.is_some() {
+            show(dialog.get(MEASURE), false);
         }
         show(dialog.get(PURGE), view == View::Recovery);
         show(dialog.get(ACCEPT), primary.is_some());
         show(dialog.get(TOGGLE), dialog.has_checks());
         if view.link_label().is_some() {
-            show(dialog.get(LOCATE), dialog.has_targets());
+            show(
+                dialog.get(LOCATE),
+                view == View::Lookup || dialog.has_targets(),
+            );
         }
         let list = dialog.get(ROWS);
         unsafe {
             SetWindowSubclass(list, Some(list_proc), ROWS as usize, 0);
         }
         dialog.rescale(s);
-        for row in &dialog.rows {
-            let detail = match view {
+        dialog.fill_list()?;
+        Ok(dialog)
+    }
+    fn fill_list(&self) -> Result<(), String> {
+        let list = self.get(ROWS);
+        for row in self.rows.borrow().iter() {
+            let detail = match self.view {
                 View::Releases => row.release_date(),
-                View::Changes | View::Receipts(_) => row.change_lines().0,
+                view if view.split() => row.change_lines().0,
                 _ => &row.detail,
             };
             if send(
@@ -293,14 +343,14 @@ impl Dialog {
                 return Err("无法显示完整清单，操作已取消。".into());
             }
         }
-        let first = match view {
-            View::Receipts(i) if i < dialog.rows.len() => i,
+        let first = match self.view {
+            View::Receipts(i) if i < self.rows.borrow().len() => i,
             _ => 0,
         };
         send(list, LB_SETCURSEL, first, 0);
-        dialog.update_detail();
-        dialog.update_buttons();
-        Ok(dialog)
+        self.update_detail();
+        self.update_buttons();
+        Ok(())
     }
     fn get(&self, id: u32) -> HWND {
         unsafe { GetDlgItem(self.hwnd, id as i32) }
@@ -318,6 +368,9 @@ impl Dialog {
             &f.regular
         };
         send(self.get(INFO), WM_SETFONT, info.handle() as usize, 0);
+        if self.view == View::Lookup {
+            send(self.get(INPUT), WM_SETFONT, f.body.handle() as usize, 0);
+        }
         send(
             self.get(ROWS),
             LB_SETITEMHEIGHT,
@@ -329,6 +382,18 @@ impl Dialog {
     }
     fn row_height(&self) -> i32 {
         self.scale.get().px(if self.view.split() { 67 } else { 57 })
+    }
+    fn detail_height(&self, height: i32) -> i32 {
+        let s = self.scale.get();
+        let small = height < s.px(460);
+        s.px(
+            match (self.view == View::Recovery && self.lookup.is_some(), small) {
+                (true, true) => 60,
+                (true, false) => 102,
+                (false, true) => 42,
+                (false, false) => 61,
+            },
+        )
     }
     fn layout(&self) {
         let s = self.scale.get();
@@ -347,13 +412,22 @@ impl Dialog {
         if self.view == View::Releases {
             self.layout_releases(r);
         } else {
-            let info_h = if h < p(460) { p(42) } else { p(61) };
+            let info_h = self.detail_height(h);
             let info_y = y - p(24) - info_h;
             place(
                 self.get(ROWS),
                 rect(p(22), p(96), w - p(44), info_y - p(116)),
             );
-            place(self.get(INFO), rect(p(30), info_y, w - p(60), info_h));
+            let reserve = if self.lookup.is_some() {
+                place(self.get(MEASURE), rect(w - p(124), info_y, p(94), p(33)));
+                p(105)
+            } else {
+                0
+            };
+            place(
+                self.get(INFO),
+                rect(p(30), info_y, w - p(60) - reserve, info_h),
+            );
         }
         let mut toggle_width = p(181);
         if self.view == View::Recovery && self.has_targets() {
@@ -368,13 +442,14 @@ impl Dialog {
     }
     fn selected(&self) -> Vec<usize> {
         self.rows
+            .borrow()
             .iter()
             .enumerate()
             .filter_map(|(i, r)| (r.enabled && r.checked.get()).then_some(i))
             .collect()
     }
     fn toggle(&self, index: usize) {
-        if let Some(row) = self.rows.get(index)
+        if let Some(row) = self.rows.borrow().get(index)
             && row.enabled
             && self.has_checks()
         {
@@ -384,10 +459,27 @@ impl Dialog {
     }
     fn update_detail(&self) {
         let i = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
-        if let Some(row) = self.rows.get(i) {
+        if let Some(panel) = &self.lookup {
+            // Clicking the current row's checkbox is not a focus change.
+            // Keep an in-flight or completed estimate visible in that case.
+            if panel.focus.replace(Some(i)) == Some(i) {
+                return;
+            }
+            if self.view == View::Lookup {
+                show(
+                    self.get(ACCEPT),
+                    !self.is_isolation() && !self.is_receipt_hit(),
+                );
+                unsafe {
+                    SetWindowTextW(self.get(LOCATE), wide(self.link_text()).as_ptr());
+                }
+            }
+            self.reset_measure(i);
+        }
+        if let Some(row) = self.rows.borrow().get(i) {
             let detail = match self.view {
                 View::Releases => row.release_notes(),
-                View::Changes | View::Receipts(_) => row.change_lines().2,
+                view if view.split() => row.change_lines().2,
                 _ => &row.detail,
             };
             let value = detail.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -403,6 +495,9 @@ impl Dialog {
         }
     }
     fn can_accept(&self) -> bool {
+        if self.view == View::Lookup {
+            return self.primary.is_some() && self.can_preflight();
+        }
         if self.view.split() {
             return self.primary.is_some();
         }
@@ -438,6 +533,8 @@ impl Dialog {
     fn command(&self, id: u32) {
         match id {
             CANCEL => self.result.set(CANCEL),
+            SEARCH if self.view == View::Lookup => self.search_path(),
+            MEASURE if self.lookup.is_some() => self.measure_folder(),
             LOCATE if self.change_target().is_some() => self.result.set(LOCATE),
             ACCEPT if matches!(self.view, View::Receipts(_)) && self.can_accept() => {
                 let edit = self.get(INFO);
@@ -452,8 +549,12 @@ impl Dialog {
                 self.result.set(id)
             }
             TOGGLE if self.has_checks() => {
-                let value = self.rows.iter().any(|r| r.enabled && !r.checked.get());
-                for row in &self.rows {
+                let value = self
+                    .rows
+                    .borrow()
+                    .iter()
+                    .any(|r| r.enabled && !r.checked.get());
+                for row in self.rows.borrow().iter() {
                     row.checked.set(row.enabled && value)
                 }
                 self.update_buttons();
@@ -469,6 +570,11 @@ impl Dialog {
         let r = client(self.hwnd);
         let w = r.right;
         c.fill(r, WHITE);
+        if self.view == View::Lookup {
+            self.draw_query(&c, &f, r);
+            self.change_background(&c, &f, r);
+            return;
+        }
         c.text(
             &self.title,
             rect(p(22), p(13), w - p(44), p(32)),
@@ -497,7 +603,7 @@ impl Dialog {
             self.release_background(&c, &f, r);
             return;
         }
-        let h = if r.bottom < p(460) { p(42) } else { p(61) };
+        let h = self.detail_height(r.bottom);
         let y = r.bottom - p(78) - h;
         c.round(rect(p(21), p(95), w - p(42), y - p(114)), p(6), WHITE, LINE);
         c.round(
@@ -508,7 +614,10 @@ impl Dialog {
         );
         if self.primary.is_none() {
             c.text(
-                &format!("共 {} 项  ·  选择一行查看完整信息", self.rows.len()),
+                &format!(
+                    "共 {} 项  ·  选择一行查看完整信息",
+                    self.rows.borrow().len()
+                ),
                 rect(p(23), r.bottom - p(54), w - p(145), p(35)),
                 &f.small,
                 MUTED,
@@ -523,7 +632,8 @@ impl Dialog {
         let c = Canvas::new(d.hDC);
         let r = d.rcItem;
         if d.CtlID == ROWS {
-            let Some(row) = self.rows.get(d.itemID as usize) else {
+            let rows = self.rows.borrow();
+            let Some(row) = rows.get(d.itemID as usize) else {
                 return;
             };
             let highlight = d.itemState & ODS_SELECTED != 0;
@@ -574,7 +684,7 @@ impl Dialog {
         let down = d.itemState & ODS_SELECTED != 0;
         if d.CtlID == TOGGLE {
             let selected = self.selected().len();
-            let total = self.rows.iter().filter(|r| r.enabled).count();
+            let total = self.rows.borrow().iter().filter(|r| r.enabled).count();
             c.checkbox(
                 rect(0, 0, p(28), r.bottom),
                 s,
@@ -596,18 +706,30 @@ impl Dialog {
             );
         } else {
             let (label, bg, fg, outline) = match d.CtlID {
-                LOCATE if !enabled => (
-                    self.view.link_label().unwrap_or_default(),
-                    PALE,
-                    FAINT,
-                    LINE,
-                ),
+                LOCATE if !enabled => (self.link_text(), PALE, FAINT, LINE),
                 LOCATE if self.view == View::Recovery => (
                     "查看回执",
                     if down { PALE } else { WHITE },
                     if enabled { SOFT } else { FAINT },
                     LINE,
                 ),
+                MEASURE => (
+                    if enabled {
+                        "估算占用"
+                    } else {
+                        "估算中…"
+                    },
+                    if down { WARM } else { WHITE },
+                    if enabled { SOFT } else { MUTED },
+                    LINE,
+                ),
+                SEARCH => (
+                    "反查",
+                    if down { WARM } else { PALE },
+                    if enabled { ACCENT } else { FAINT },
+                    if enabled { ACCENT } else { LINE },
+                ),
+                ACCEPT if self.view == View::Lookup && !enabled => ("卸载预检", PALE, FAINT, LINE),
                 ACCEPT if self.view.split() && self.has_targets() => (
                     self.primary.as_deref().unwrap_or_default(),
                     if down { PALE } else { WHITE },
@@ -624,7 +746,7 @@ impl Dialog {
                     };
                     (
                         if d.CtlID == LOCATE {
-                            self.view.link_label().unwrap_or_default()
+                            self.link_text()
                         } else {
                             self.primary.as_deref().unwrap_or_default()
                         },
@@ -663,6 +785,9 @@ impl Dialog {
         }
         let focus = unsafe { GetFocus() };
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        if self.view == View::Lookup && self.lookup_key(m.wParam as u16, focus, ctrl) {
+            return true;
+        }
         match m.wParam as u16 {
             VK_ESCAPE => self.command(CANCEL),
             VK_SPACE if focus == self.get(ROWS) => {
@@ -683,7 +808,7 @@ impl Dialog {
             },
             VK_RETURN
                 if !focus.is_null()
-                    && [TOGGLE, ACCEPT, PURGE, CANCEL, LOCATE]
+                    && [TOGGLE, ACCEPT, PURGE, CANCEL, LOCATE, MEASURE]
                         .iter()
                         .any(|i| focus == self.get(*i)) =>
             {
@@ -700,7 +825,11 @@ impl Dialog {
             #[cfg(not(test))]
             {
                 ShowWindow(self.hwnd, SW_SHOWNORMAL);
-                SetFocus(self.get(ROWS));
+                SetFocus(self.get(if self.view == View::Lookup {
+                    INPUT
+                } else {
+                    ROWS
+                }));
             }
             #[cfg(test)]
             {
@@ -794,6 +923,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_CTLCOLOREDIT if d.view == View::Lookup => theme::field(wp as HDC, WHITE),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => theme::field(wp as HDC, PALE),
             WM_CTLCOLORLISTBOX => theme::field(wp as HDC, WHITE),
             WM_DRAWITEM if lp != 0 => {
@@ -804,10 +934,24 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = d.row_height() as u32;
                 1
             }
+            WM_DROPFILES if d.view == View::Lookup => {
+                d.lookup_input(dropped_path(wp));
+                0
+            }
+            LOOKUP_READY if d.lookup.is_some() => {
+                d.receive_lookup();
+                0
+            }
             WM_COMMAND => {
                 let id = (wp & 65535) as u32;
                 let code = (wp >> 16) as u32;
-                if id == ROWS && code == LBN_SELCHANGE {
+                if id == INPUT && d.view == View::Lookup {
+                    if code == EN_CHANGE {
+                        d.input_changed();
+                    } else if matches!(code, EN_SETFOCUS | EN_KILLFOCUS) {
+                        invalidate(h);
+                    }
+                } else if id == ROWS && code == LBN_SELCHANGE {
                     d.update_detail()
                 } else if code == BN_CLICKED {
                     d.command(id)

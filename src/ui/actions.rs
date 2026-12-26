@@ -119,6 +119,7 @@ impl Ui {
                     if self.generation.load(Ordering::Relaxed) == seq =>
                 {
                     let n = scan.items.len();
+                    self.skipped.set(scan.skipped);
                     self.sidebar.clear_cache();
                     self.sidebar.awaiting_refresh.set(false);
                     self.scanning.set(false);
@@ -209,6 +210,8 @@ impl Ui {
             (COMPARE, idle),
             (RECOVER, idle),
             (RECEIPTS, idle),
+            (LOOKUP, idle),
+            (LOOKUP_PATH, idle),
             (SELECT_ALL, !self.model.borrow().visible.is_empty()),
         ] {
             unsafe {
@@ -597,6 +600,7 @@ impl Ui {
     fn options(&self) {
         let menu = Menu::new();
         let idle = if self.idle() { 0 } else { MF_GRAYED };
+        menu.add(LOOKUP, "路径反查…\tCtrl+L", idle);
         menu.add(RECEIPTS, "卸载回执…\tCtrl+H", idle);
         let flags = if self.model.borrow().show_components {
             MF_CHECKED
@@ -788,6 +792,12 @@ impl Ui {
             CHECK_UPDATE if self.idle() && self.updates.can_check() => self.check_updates(),
             CHANGELOG if self.idle() => self.open_changelog(),
             KEEP_PATH if self.idle() => self.toggle_keep(),
+            LOOKUP if self.idle() => self.open_lookup(self.query_path().map(Ok)),
+            LOOKUP_PATH if self.idle() => {
+                if let Some(path) = self.selected_folder() {
+                    self.open_lookup(Some(Ok(path)));
+                }
+            }
             KEEP_LIST if self.idle() => self.manage_kept(),
             PATHS | HIDE_PATHS => {
                 self.sidebar
@@ -888,7 +898,7 @@ impl Ui {
             ABOUT => native::notice(
                 self.hwnd,
                 &format!("Fox Uninstaller  {}", env!("CARGO_PKG_VERSION")),
-                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + I　关联路径预览\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 确认卸载\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n可勾选多项或使用 Ctrl、Shift 批量卸载。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
+                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + L　路径反查，也可直接拖入文件或文件夹\nCtrl + I　关联路径预览\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 确认卸载\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n可勾选多项或使用 Ctrl、Shift 批量卸载。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
                 false,
             ),
             _ => {}

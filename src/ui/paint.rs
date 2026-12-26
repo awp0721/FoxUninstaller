@@ -141,7 +141,17 @@ impl Canvas {
             RoundRect(self.dc, r.left, r.top, r.right, r.bottom, diam, diam);
         }
     }
-    pub fn text(&self, label: &str, mut r: RECT, font: &Font, color: u32, alignment: u32) {
+    pub fn text(&self, label: &str, r: RECT, font: &Font, color: u32, alignment: u32) {
+        self.text_with_font(label, r, font.handle(), color, alignment)
+    }
+    pub(super) fn text_with_font(
+        &self,
+        label: &str,
+        mut r: RECT,
+        font: HFONT,
+        color: u32,
+        alignment: u32,
+    ) {
         // The empty UTF-16 Vec has a dangling sentinel pointer (0x2). DrawTextW can
         // inspect the first character even with a zero count, particularly on first paint.
         if label.is_empty() || r.right <= r.left || r.bottom <= r.top {
@@ -149,7 +159,7 @@ impl Canvas {
         }
         let label = wide(label);
         unsafe {
-            SelectObject(self.dc, font.0);
+            SelectObject(self.dc, font);
             SetTextColor(self.dc, theme::tone(color));
             DrawTextW(
                 self.dc,
@@ -290,6 +300,7 @@ impl Layout {
         b[19] = rect(left - px(8) - toggle, px(83), toggle, px(34));
         let status = rect(0, h - px(37), w, px(37));
         b[23] = rect(w - px(110), status.top + px(4), px(96), px(29));
+        b[24] = rect(w - px(214), status.top + px(4), px(96), px(29));
         let panel_width = if preview {
             (w * 31 / 100).clamp(px(276), px(368))
         } else {
@@ -413,6 +424,11 @@ impl Ui {
             let y = (l.list.top + l.list.bottom) / 2;
             let (title, hint) = if self.scanning.get() {
                 ("正在读取已安装的软件…", "")
+            } else if Self::looks_like_path(&model.query) {
+                (
+                    "按 Enter 反查路径",
+                    "查看哪些软件登记了这个位置。也可以直接拖入文件或文件夹。",
+                )
             } else if !model.query.is_empty() {
                 ("没有匹配的软件", "请更换关键词，或按 Esc 清空搜索。")
             } else {
@@ -473,8 +489,8 @@ impl Ui {
             format!("{} 个应用", model.visible.len())
         };
         let bar = inset(l.status, px(22), 0);
-        let right = w - px(128);
-        let split = (right / 2).max(px(290));
+        let right = w - px(232);
+        let split = (right / 2).max(px(290)).min(right - px(95));
         c.fill(rect(right + px(8), bar.top + px(11), 1, px(15)), LINE);
         c.text(
             &stats,
@@ -531,7 +547,7 @@ impl Ui {
         };
         c.fill(r, WHITE);
         match id {
-            RECEIPTS => {
+            RECEIPTS | LOOKUP => {
                 c.fill(r, PALE);
                 if hover {
                     c.round(r, px(9), WARM, WARM);
@@ -544,22 +560,26 @@ impl Ui {
                     FAINT
                 };
                 c.text(
-                    "\u{e81c}",
+                    if id == LOOKUP { "\u{e721}" } else { "\u{e81c}" },
                     rect(px(5), 0, px(22), h),
                     &f.mini,
                     ink,
                     DT_CENTER,
                 );
                 c.text(
-                    "卸载回执",
+                    button_label(id),
                     rect(px(31), 0, w - px(31), h),
                     &f.regular,
                     ink,
                     DT_LEFT,
                 );
             }
-            KEEP_PATH => {
-                let (label, kept, _) = self.keep_button_state();
+            KEEP_PATH | LOOKUP_PATH => {
+                let (label, kept, _) = if id == LOOKUP_PATH {
+                    (button_label(id), false, true)
+                } else {
+                    self.keep_button_state()
+                };
                 let (bg, ink) = if !active {
                     (PALE, MUTED)
                 } else if kept || hover {

@@ -106,6 +106,11 @@ fn shared_paths_explain_the_block_and_disable_keep() {
     };
     ui.receive_paths(ui.sidebar.version.load(Ordering::Relaxed), Arc::new(data));
     assert_eq!(ui.keep_button_state(), ("自动跳过", false, false));
+    assert_eq!(ui.selected_folder().as_deref(), Some(shared.path.as_str()));
+    assert_ne!(
+        unsafe { GetWindowLongW(ui.button(LOOKUP_PATH), GWL_STYLE) } as u32 & WS_VISIBLE,
+        0
+    );
     assert_eq!(unsafe { IsWindowEnabled(ui.button(KEEP_PATH)) }, 0);
     ui.handle_command(KEEP_PATH);
     assert!(ui.keep.borrow().paths().is_empty());
@@ -171,6 +176,13 @@ fn complete_partial_and_stale_sizes_preserve_selection_and_registration() {
     assert_eq!(ui.model.borrow().estimated_sizes, 1);
     assert_eq!(ui.entry().unwrap(), entry);
     capture(&ui, "sidebar");
+    send(side.list.get(), LB_SETCURSEL, 2, 0);
+    ui.path_selected();
+    assert!(ui.selected_folder().is_none());
+    assert_eq!(
+        unsafe { GetWindowLongW(ui.button(LOOKUP_PATH), GWL_STYLE) } as u32 & WS_VISIBLE,
+        0
+    );
     ui.choose_theme(Some(true));
     send(side.list.get(), LB_SETCURSEL, 1, 0);
     ui.path_selected();

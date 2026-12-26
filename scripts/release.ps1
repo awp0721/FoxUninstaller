@@ -1,6 +1,6 @@
 # Build from the project root so Cargo discovers .cargo/config.toml.
 [CmdletBinding()]
-param([switch]$Offline, [switch]$TestLaunch)
+param([switch]$Offline, [switch]$TestLaunch, [switch]$Versioned)
 $ErrorActionPreference = 'Stop'
 
 function Invoke-FoxCargo {
@@ -26,10 +26,15 @@ try {
     if ($check.ExitCode -ne 0) { throw "The self-test failed (exit $($check.ExitCode))." }
 
     if ($TestLaunch) {
-        & (Join-Path $PSScriptRoot 'test-launch.ps1') -Path $exe.FullName -TestComparison -TestReceipts
+        & (Join-Path $PSScriptRoot 'test-launch.ps1') -Path $exe.FullName -TestComparison -TestReceipts -TestLookup
     }
 
     $dist = Join-Path $project 'dist'
+    if ($Versioned) {
+        $version = $exe.VersionInfo.ProductVersion
+        if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid EXE product version.' }
+        $dist = Join-Path $dist "v$version"
+    }
     if (!(Test-Path -LiteralPath $dist)) { New-Item -ItemType Directory -Path $dist | Out-Null }
     $out = Join-Path $dist 'FoxUninstaller.exe'
     Copy-Item -LiteralPath $exe.FullName -Destination $out

@@ -67,6 +67,29 @@ pub struct Line {
     pub link: Option<String>,
 }
 
+impl Line {
+    // Version 1 stores the displayed address on its own first line. Only
+    // folder rows use this convention. Never search arbitrary outcome/error
+    // text for a path, or use receipt text as an operation target.
+    pub(crate) fn folder_hint(&self) -> Option<&str> {
+        if !matches!(
+            self.state,
+            State::Skipped
+                | State::Kept
+                | State::Isolated
+                | State::Restored
+                | State::Purged
+                | State::Failed
+        ) || !matches!(
+            self.label.split_once("   ·   ")?.0,
+            "安装目录" | "关联目录" | "目录重叠"
+        ) {
+            return None;
+        }
+        self.detail.lines().next()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub date: String,

@@ -160,7 +160,7 @@ impl Vault {
         }
         Ok(())
     }
-    fn read(&self, id: &str, roots: &Roots) -> io::Result<Record> {
+    pub(super) fn read(&self, id: &str, roots: &Roots) -> io::Result<Record> {
         let f = File::options()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)

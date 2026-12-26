@@ -8,7 +8,7 @@ use crate::{
     local, registry,
 };
 pub use diff::{Change, Kind};
-pub use store::clear;
+pub use store::{clear, load};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Snapshot {

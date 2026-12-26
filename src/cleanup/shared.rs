@@ -12,6 +12,10 @@ pub struct SharedPath {
 // A broad or system-wide registration can block cleanup without being useful
 // evidence that a particular application shares an installation directory.
 fn specific(path: &str) -> bool {
+    specific_folder(path, rules::segment)
+}
+
+pub(super) fn specific_folder(path: &str, valid_leaf: impl FnOnce(&str) -> bool) -> bool {
     let Some(dir) = command::local_path(path) else {
         return false;
     };
@@ -39,7 +43,7 @@ fn specific(path: &str) -> bool {
     }) && dir
         .file_name()
         .and_then(|s| s.to_str())
-        .is_some_and(rules::segment)
+        .is_some_and(valid_leaf)
 }
 
 impl Guard<'_> {

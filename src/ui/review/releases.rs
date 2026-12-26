@@ -42,7 +42,7 @@ impl Dialog {
         c.round(versions, p(6), WHITE, LINE);
         c.round(notes, p(12), PALE, LINE);
         let index = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
-        if let Some(row) = self.rows.get(index) {
+        if let Some(row) = self.rows.borrow().get(index) {
             let mut header = inset(notes, p(16), 0);
             header.bottom = header.top + p(44);
             c.fill(
@@ -59,7 +59,10 @@ impl Dialog {
         let hint = if self.primary.is_some() && index != 0 {
             "选择最新版本即可下载更新".into()
         } else {
-            format!("共 {} 个版本   ·   更新说明可复制", self.rows.len())
+            format!(
+                "共 {} 个版本   ·   更新说明可复制",
+                self.rows.borrow().len()
+            )
         };
         c.text(
             &hint,

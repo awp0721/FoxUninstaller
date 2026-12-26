@@ -104,6 +104,67 @@ impl Drop for Temp {
 }
 
 #[test]
+fn lookup_verifies_the_manifest_parent_and_folder_identity_without_restoring() {
+    let temp = Temp::new();
+    let vault = temp.vault();
+    let candidate = temp.data();
+    let record = Record::isolate(&candidate, &vault, &temp.roots).unwrap();
+    let backup = temp.folder().with_file_name(record.id());
+    let inspect = |path: &Path| lookup::inspect_isolation(path, &vault, &temp.roots);
+    let hit = inspect(&backup).unwrap();
+    assert_eq!(hit.occupied, Some(false));
+    assert_eq!(hit.record, record);
+    assert!(record.is_live_folder() && !temp.folder().exists());
+    let measure = || lookup::measure_in(&record, &vault, &temp.roots, &|| false);
+    let Some(lookup::Found::Measured(info, Some(size))) = measure() else {
+        panic!()
+    };
+    assert_eq!(
+        size,
+        Estimate {
+            bytes: 6,
+            complete: true
+        }
+    );
+    assert_eq!(info.record, record);
+    assert!(lookup::measure_in(&record, &vault, &temp.roots, &|| true).is_none());
+    let nested = backup.join(new_id().unwrap());
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("hidden"), b"skip").unwrap();
+    let Some(lookup::Found::Measured(_, Some(partial))) = measure() else {
+        panic!()
+    };
+    assert_eq!(
+        partial,
+        Estimate {
+            bytes: 6,
+            complete: false
+        }
+    );
+    assert_eq!(hit.folder, backup);
+    assert!(inspect(&temp.root.join(record.id())).is_none());
+    assert!(inspect(&backup.with_file_name(".FoxUndo-invalid")).is_none());
+    fs::create_dir(temp.folder()).unwrap();
+    assert_eq!(inspect(&backup).unwrap().occupied, Some(true));
+    assert!(inspect(&temp.folder()).is_none());
+    let moved = backup.with_file_name("moved-fixture");
+    fs::rename(&backup, &moved).unwrap();
+    fs::create_dir(&backup).unwrap();
+    assert!(inspect(&backup).is_none() && !record.is_live_folder());
+    assert!(measure().is_none());
+    fs::remove_dir(&backup).unwrap();
+    fs::rename(&moved, &backup).unwrap();
+    assert!(inspect(&backup).is_some());
+    vault.forget(&record, &temp.roots).unwrap();
+    assert!(measure().is_none());
+    assert!(inspect(&backup).is_none());
+    assert_eq!(
+        fs::read(backup.join("subdir").join("用户 数据.txt")).unwrap(),
+        b"sample"
+    );
+}
+
+#[test]
 fn directory_is_reversible_across_reopen_and_never_overwrites() {
     let temp = Temp::new();
     let c = temp.data();
