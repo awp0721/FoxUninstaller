@@ -24,6 +24,9 @@ impl Dialog {
     fn measuring(&self, working: bool) {
         let button = self.get(MEASURE);
         unsafe {
+            if working && GetFocus() == button {
+                SetFocus(self.get(ROWS));
+            }
             EnableWindow(button, (!working) as i32);
             SetWindowTextW(
                 button,

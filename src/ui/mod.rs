@@ -6,6 +6,7 @@ mod keep;
 mod paint;
 mod preview;
 mod review;
+mod selection;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -17,6 +18,7 @@ use crate::{
     cleanup, command, compare, native, receipts, registry, wide,
 };
 use paint::*;
+use selection::mouse_point;
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -189,6 +191,7 @@ struct Ui {
     confirming: Cell<bool>,
     applying: Cell<bool>,
     syncing: Cell<bool>,
+    preview_deferred: Cell<bool>,
     preference: Cell<Option<bool>>,
     queue: RefCell<batch::Queue>,
     last_removed: RefCell<Vec<Entry>>,
@@ -364,6 +367,7 @@ impl Ui {
             confirming: Cell::default(),
             applying: Cell::default(),
             syncing: Cell::default(),
+            preview_deferred: Cell::default(),
             preference: Cell::default(),
             queue: RefCell::default(),
             last_removed: RefCell::default(),
@@ -445,6 +449,10 @@ impl Ui {
             }
         }
     }
+    fn focus_content(&self) {
+        let empty = self.model.borrow().visible.is_empty();
+        unsafe { SetFocus(if empty { self.edit } else { self.list }) };
+    }
     fn relayout(&self) {
         let r = client(self.hwnd);
         if r.right < 1 || r.bottom < 1 {
@@ -462,7 +470,11 @@ impl Ui {
                 BUTTONS[i],
                 DETAILS | FOLDER | RECOVER | COMPARE | HIDE_PATHS | FIRST_COL..=LAST_COL
             ) {
-                show(hwnd, l.buttons[i].right > l.buttons[i].left);
+                let visible = l.buttons[i].right > l.buttons[i].left;
+                if !visible && unsafe { GetFocus() } == hwnd {
+                    self.focus_content();
+                }
+                show(hwnd, visible);
             }
         }
         let end = if self.model.borrow().query.is_empty() {
@@ -537,45 +549,6 @@ impl Ui {
             &state as *const _ as isize,
         );
     }
-    fn select(&self, index: Option<usize>) {
-        self.set_rows(&index.into_iter().collect::<Vec<_>>())
-    }
-    fn set_rows(&self, indices: &[usize]) {
-        self.syncing.set(true);
-        self.state(usize::MAX, LVIS_SELECTED | LVIS_FOCUSED, 0);
-        for (idx, &row) in indices.iter().enumerate() {
-            let state = LVIS_SELECTED | if idx == 0 { LVIS_FOCUSED } else { 0 };
-            self.state(row, state, state);
-        }
-        if let Some(&first) = indices.first() {
-            send(self.list, LVM_ENSUREVISIBLE, first, 0);
-        }
-        self.syncing.set(false);
-        self.actions();
-    }
-    fn toggle(&self, row: usize) {
-        if row >= self.model.borrow().visible.len() {
-            return;
-        }
-        let selected = send(self.list, LVM_GETITEMSTATE, row, LVIS_SELECTED as isize) != 0;
-        self.state(
-            row,
-            LVIS_SELECTED | LVIS_FOCUSED,
-            LVIS_FOCUSED | if selected { 0 } else { LVIS_SELECTED },
-        );
-        send(self.list, LVM_SETSELECTIONMARK, 0, row as isize);
-        self.actions();
-    }
-    fn select_all(&self, toggle: bool) {
-        let count = self.model.borrow().visible.len();
-        let bits = if toggle && self.selection_count() == count {
-            0
-        } else {
-            LVIS_SELECTED
-        };
-        self.state(usize::MAX, LVIS_SELECTED, bits);
-        self.actions();
-    }
     fn entry(&self) -> Option<Entry> {
         if self.selection_count() != 1 {
             return None;
@@ -589,44 +562,6 @@ impl Ui {
         }
         let row = self.selected()?;
         self.model.borrow().row(row)?.issue
-    }
-    fn update_model(&self, apply: impl FnOnce(&mut Catalog), keep: bool) {
-        let remember: HashSet<Source> = if keep {
-            self.entries().into_iter().map(|e| e.source).collect()
-        } else {
-            HashSet::new()
-        };
-        apply(&mut self.model.borrow_mut());
-        self.synchronize(remember);
-    }
-    fn synchronize(&self, selected: HashSet<Source>) {
-        let (n, positions, blank) = {
-            let m = self.model.borrow();
-            (
-                m.visible.len(),
-                m.visible
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &idx)| {
-                        selected.contains(&m.items[idx].data.source).then_some(i)
-                    })
-                    .collect::<Vec<_>>(),
-                m.query.is_empty(),
-            )
-        };
-        self.syncing.set(true);
-        send(self.list, LVM_SETITEMCOUNT, n, 0);
-        self.set_rows(&positions);
-        if positions.is_empty() && n > 0 {
-            send(self.list, LVM_ENSUREVISIBLE, 0, 0);
-        }
-        show(self.list, n > 0);
-        show(self.button(CLEAR), !blank);
-        self.relayout();
-        self.actions();
-        for hwnd in &self.buttons {
-            invalidate(*hwnd);
-        }
     }
 
     fn query_changed(&self) {
@@ -648,6 +583,13 @@ impl Ui {
         let vk = msg.wParam as u16;
         let focus = unsafe { GetFocus() };
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        if msg.lParam & (1 << 30) != 0
+            && (matches!(vk, VK_RETURN | VK_ESCAPE | VK_F5)
+                || ctrl && matches!(vk, VK_I | VK_D | VK_H | VK_L | VK_A)
+                || focus == self.list && matches!(vk, VK_SPACE | VK_DELETE))
+        {
+            return true;
+        }
         match vk {
             VK_F if ctrl => {
                 unsafe {
@@ -658,27 +600,30 @@ impl Ui {
             VK_A if ctrl && (focus == self.edit || focus == self.sidebar.text.get()) => {
                 send(focus, EM_SETSEL, 0, -1);
             }
-            VK_I if ctrl => self.handle_command(PATHS),
+            VK_I if ctrl && unsafe { IsWindowEnabled(self.button(PATHS)) } != 0 => {
+                self.handle_command(PATHS)
+            }
             VK_D if ctrl => self.handle_command(COMPARE),
             VK_H if ctrl => self.handle_command(RECEIPTS),
             VK_L if ctrl => self.handle_command(LOOKUP),
             VK_A if focus == self.list && ctrl => self.select_all(false),
             VK_SPACE if focus == self.list => {
-                let row = send(
-                    self.list,
-                    LVM_GETNEXTITEM,
-                    usize::MAX,
-                    LVNI_FOCUSED as isize,
-                );
-                if row >= 0 {
-                    self.toggle(row as usize);
+                self.focus_cues(true);
+                if let Some(row) = self.focused().or_else(|| self.top_row()) {
+                    send(self.list, LVM_ENSUREVISIBLE, row, 0);
+                    self.toggle(row);
                 }
             }
             VK_F5 => self.handle_command(REFRESH),
-            VK_ESCAPE => {
-                self.handle_command(CLEAR);
+            VK_ESCAPE if self.model.borrow().query.is_empty() => {
+                if self.selection_count() > 0 {
+                    self.select(None);
+                    unsafe { SetFocus(self.list) };
+                }
             }
+            VK_ESCAPE => self.handle_command(CLEAR),
             VK_TAB => unsafe {
+                self.focus_cues(true);
                 let next =
                     GetNextDlgTabItem(self.hwnd, focus, (GetKeyState(VK_SHIFT as i32) < 0) as i32);
                 if !next.is_null() {
@@ -698,7 +643,11 @@ impl Ui {
                     self.select(Some(0));
                 }
             }
-            VK_DELETE if focus == self.list && !self.running.get() => {
+            VK_DELETE
+                if focus == self.list
+                    && !self.running.get()
+                    && unsafe { IsWindowEnabled(self.button(UNINSTALL)) } != 0 =>
+            {
                 self.handle_command(UNINSTALL)
             }
             VK_RETURN if focus == self.list => self.handle_command(DETAILS),
@@ -777,28 +726,28 @@ unsafe extern "system" fn list_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
-    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
-        && let Some(ui) = current()
-    {
-        let x = lp as i16 as i32;
-        if x >= 0 && x < ui.scale.get().px(45) {
-            if msg == WM_LBUTTONDOWN {
-                let mut hit = LVHITTESTINFO {
-                    pt: POINT {
-                        x,
-                        y: (lp >> 16) as i16 as i32,
-                    },
-                    ..Default::default()
-                };
-                let row = send(h, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
-                if row >= 0 {
-                    unsafe {
-                        SetFocus(h);
-                    }
-                    ui.toggle(row as usize);
-                }
+    if let Some(ui) = current().filter(|u| u.list == h) {
+        match msg {
+            // A fast second press arrives as DBLCLK in place of DOWN.
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                ui.click_list(wp, lp);
+                return 0;
             }
-            return 0;
+            WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE => {
+                let result = unsafe { DefSubclassProc(h, msg, wp, lp) };
+                invalidate(h);
+                return result;
+            }
+            WM_KEYDOWN
+                if matches!(
+                    wp as u16,
+                    VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT
+                ) =>
+            {
+                ui.focus_cues(true);
+                return ui.change_selection(|| unsafe { DefSubclassProc(h, msg, wp, lp) });
+            }
+            _ => {}
         }
     }
     unsafe { DefSubclassProc(h, msg, wp, lp) }
@@ -826,7 +775,7 @@ unsafe extern "system" fn button_proc(
                     TrackMouseEvent(&mut track);
                     invalidate(h);
                 }
-                WM_MOUSELEAVE => {
+                WM_MOUSELEAVE | WM_ENABLE | WM_SHOWWINDOW if msg == WM_MOUSELEAVE || wp == 0 => {
                     if ui.hot.get() == id as u32 {
                         ui.hot.set(0);
                     }
@@ -910,16 +859,6 @@ unsafe fn notification(ui: &Ui, lp: LPARAM) -> LRESULT {
                 }
             }
             LVN_ITEMCHANGED | LVN_ODSTATECHANGED if !ui.syncing.get() => ui.actions(),
-            NM_DBLCLK => {
-                let row = (*(lp as *const NMITEMACTIVATE)).iItem;
-                if row >= 0
-                    && ui.selection_count() == 1
-                    && !ui.running.get()
-                    && ui.selected() == Some(row as usize)
-                {
-                    ui.handle_command(UNINSTALL);
-                }
-            }
             _ => {}
         }
     }
@@ -957,7 +896,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_SIZE => {
                 if wp as u32 != SIZE_MINIMIZED {
-                    ui.relayout()
+                    ui.resize()
                 }
                 0
             }
@@ -971,10 +910,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 0
             }
             WM_DPICHANGED => {
+                let top = ui.top_row();
                 ui.scale_controls(Scale((wp & 65535) as u32));
                 place(hwnd, *(lp as *const RECT));
                 ui.relayout();
-                ui.refresh();
+                if let Some(row) = top {
+                    ui.scroll_to_top(row);
+                }
+                0
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK
+                if PtInRect(&ui.layout.get().search, mouse_point(lp)) != 0 =>
+            {
+                SetFocus(ui.edit);
                 0
             }
             WM_DRAWITEM if lp != 0 => {
@@ -1001,7 +949,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                 } else if id == PATH_LIST && notification == LBN_SELCHANGE {
                     ui.path_selected();
-                } else if notification == BN_CLICKED {
+                } else if notification == BN_CLICKED
+                    || notification == BN_DBLCLK
+                        && matches!(id, SELECT_ALL | PATHS | THEME | FIRST_COL..=LAST_COL)
+                {
                     ui.handle_command(id);
                 }
                 0
@@ -1024,6 +975,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_TIMER if wp == 7 => {
                 KillTimer(hwnd, 7);
                 ui.refresh();
+                0
+            }
+            WM_TIMER if wp == selection::CLICK_TIMER => {
+                if ui.cancel_preview_delay() {
+                    ui.actions();
+                }
                 0
             }
             WM_TIMER if wp == preview::TIMER => {

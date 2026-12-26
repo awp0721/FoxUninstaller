@@ -31,6 +31,87 @@ fn sample_paths() -> Arc<cleanup::Preview> {
     Arc::new(p)
 }
 
+fn sidebar_with_paths() -> Rc<Ui> {
+    let ui = Ui::new().unwrap();
+    ui.scale_controls(Scale(96));
+    place(ui.hwnd, rect(0, 0, 1050, 720));
+    ui.update_model(|m| m.replace(examples()), false);
+    ui.select(Some(7));
+    ui.sidebar.cancel(ui.hwnd);
+    let id = ui.sidebar.version.load(Ordering::Relaxed);
+    ui.receive_paths(id, sample_paths());
+    ui.receive_estimate(id, None);
+    ui
+}
+
+#[test]
+fn clicking_blank_space_does_not_switch_the_path_for_keep() {
+    let ui = sidebar_with_paths();
+    let list = ui.sidebar.list.get();
+    let h = send(list, LB_GETITEMHEIGHT, 0, 0);
+    let click = |y: isize| {
+        assert!(y < client(list).bottom as isize);
+        let lp = (y << 16) | 12;
+        send(list, WM_LBUTTONDOWN, 1, lp);
+        send(list, WM_LBUTTONUP, 0, lp);
+    };
+    click(h + h / 2);
+    let expected = &sample_paths().paths[1].path;
+    assert_eq!(ui.selected_folder().as_ref(), Some(expected));
+    click(h * 3 + 10);
+    assert_eq!(ui.selected_folder().as_ref(), Some(expected));
+    unsafe { DestroyWindow(ui.hwnd) };
+}
+
+#[test]
+fn keep_targets_the_same_path_after_lookup_and_collapsing_the_sidebar() {
+    let ui = sidebar_with_paths();
+    let list = ui.sidebar.list.get();
+    let click = |button| send(ui.button(button), BM_CLICK, 0, 0);
+    send(list, LB_SETCURSEL, 1, 0);
+    ui.path_selected();
+    let expected = &sample_paths().paths[1].path;
+    let before = ui.sidebar.version.load(Ordering::Relaxed);
+    click(LOOKUP_PATH);
+    assert_ne!(before, ui.sidebar.version.load(Ordering::Relaxed));
+    assert_eq!(ui.selected_folder().as_ref(), Some(expected));
+    unsafe { SetFocus(list) };
+    click(HIDE_PATHS);
+    assert!(!ui.sidebar.visible());
+    assert_eq!(unsafe { GetFocus() }, ui.list);
+    click(PATHS);
+    assert_eq!(ui.selected_folder().as_ref(), Some(expected));
+    click(KEEP_PATH);
+    assert_eq!(ui.keep.borrow().paths()[0].address(), *expected);
+    click(KEEP_PATH);
+    assert!(ui.keep.borrow().paths().is_empty());
+    unsafe { DestroyWindow(ui.hwnd) };
+}
+
+#[test]
+fn restoring_a_path_follows_its_address_only_in_the_same_application() {
+    let ui = sidebar_with_paths();
+    let side = &ui.sidebar;
+    let list = side.list.get();
+    send(list, LB_SETCURSEL, 1, 0);
+    ui.path_selected();
+    let expected = ui.selected_folder().unwrap();
+    side.cache.borrow_mut().clear();
+    ui.handle_command(HIDE_PATHS);
+    ui.handle_command(PATHS);
+    side.cancel(ui.hwnd);
+    let mut reordered = sample_paths();
+    Arc::make_mut(&mut reordered).paths.swap(1, 2);
+    ui.receive_paths(side.version.load(Ordering::Relaxed), reordered.clone());
+    assert_eq!(send(list, LB_GETCURSEL, 0, 0), 2);
+    assert_eq!(ui.selected_folder(), Some(expected));
+    ui.select(Some(6));
+    side.cancel(ui.hwnd);
+    ui.receive_paths(side.version.load(Ordering::Relaxed), reordered);
+    assert_eq!(send(list, LB_GETCURSEL, 0, 0), 0);
+    unsafe { DestroyWindow(ui.hwnd) };
+}
+
 #[test]
 fn lazy_worker_and_latest_selection_only() {
     let ui = Ui::new().unwrap();
@@ -209,6 +290,14 @@ fn complete_partial_and_stale_sizes_preserve_selection_and_registration() {
     assert_eq!(side.index.get(), Some(7));
     place(ui.hwnd, rect(0, 0, 748, 420));
     ui.relayout();
+    let mut current = RECT::default();
+    send(
+        ui.list,
+        LVM_GETITEMRECT,
+        ui.selected().unwrap(),
+        &mut current as *mut _ as _,
+    );
+    assert!(current.top >= 0 && current.bottom <= client(ui.list).bottom);
     capture(&ui, "sidebar-small");
     assert!(ui.layout.get().columns[1] >= 190);
     ui.scale_controls(Scale(144));

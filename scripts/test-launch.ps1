@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [string]$Path = (Join-Path $PSScriptRoot '..\dist\FoxUninstaller.exe'),
+    [switch]$TestSelection,
     [switch]$TestUpdates,
     [switch]$TestComparison,
     [switch]$TestReceipts,
@@ -28,6 +29,29 @@ public static class FoxLaunchCheck {
         return (int)result.ToUInt64();
     }
     public static int Count(IntPtr list) {return Message(list, 0x1004, null);}
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll", EntryPoint="SendMessageTimeoutW", ExactSpelling=true)]
+    private static extern IntPtr Mouse(IntPtr h, uint msg, UIntPtr buttons, IntPtr point, uint flags, uint timeout, out UIntPtr result);
+    public static void TestSelection(IntPtr main, IntPtr list, uint expectedPid) {
+        uint owner;
+        if (GetWindowThreadProcessId(list, out owner) == 0 || owner != expectedPid ||
+            GetDlgItem(main, 102) != list || Message(list, 0x1032, null) != 0)
+            throw new Exception("Expected the test process's unselected list");
+        uint dpi = GetDpiForWindow(list);
+        if (dpi == 0) throw new Exception("Cannot determine list DPI");
+        // Exercise the name and checkbox separately. No activation or command messages.
+        foreach (int x in new int[] { 110, 22 }) {
+            IntPtr point = new IntPtr((int)((18 * dpi / 96) << 16) | (int)(x * dpi / 96));
+            foreach (int expected in new int[] { 1, 0 }) {
+                UIntPtr result;
+                if (Mouse(list, 0x201, new UIntPtr(1u), point, 2, 4000, out result) == IntPtr.Zero ||
+                    Mouse(list, 0x202, UIntPtr.Zero, point, 2, 4000, out result) == IntPtr.Zero ||
+                    Message(list, 0x1032, null) != expected ||
+                    IsWindowEnabled(GetDlgItem(main, 111)) != (expected == 1))
+                    throw new Exception("Row toggle or Details state failed at x=" + x);
+            }
+        }
+    }
     public static int ScrollAndReturn(IntPtr list, int count) {
         int page = Message(list, 0x1028, null); // LVM_GETCOUNTPERPAGE
         if (count <= page || page <= 0) return 0;
@@ -150,6 +174,10 @@ try {
         throw 'The list or main window was not restored.'
     }
     Write-Output "Normal launch and search passed. Ready by $ready ms. $before visible rows after clearing search."
+    if ($TestSelection -and $before -gt 0) {
+        [FoxLaunchCheck]::TestSelection($main,$list,$process.Id)
+        Write-Output 'Row and checkbox selection, deselection and Details state passed.'
+    }
     if ($TestReceipts) {
         $lastPage = [FoxLaunchCheck]::ScrollAndReturn($list,$before)
         Write-Output "List scroll passed. Last page index $lastPage, returned to the first row."

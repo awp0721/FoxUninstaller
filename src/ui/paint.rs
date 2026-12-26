@@ -1,5 +1,9 @@
 //! Small GDI drawing primitives. All measurements except pixel borders use logical pixels.
 use super::*;
+use std::fmt::Write;
+
+#[cfg(test)]
+mod tests;
 
 pub const fn rgb(hex: u32) -> u32 {
     (hex >> 16) | (hex & 0xff00) | ((hex & 0xff) << 16)
@@ -259,8 +263,9 @@ impl Layout {
         let recover = w >= px(962);
         let search_right = x - px(172 + 112 * (compare as i32 + recover as i32));
         let search_width = (w * 37 / 100 - if recover { px(86) } else { 0 })
-            .clamp(px(242), px(400))
-            .min(search_right - px(242));
+            .min(search_right - px(242))
+            .clamp(px(264), px(400))
+            .min(search_right - px(74));
         let search = rect(search_right - search_width, px(17), search_width, px(38));
         b[0] = rect(search_right + px(12), px(17), px(76), px(38));
         b[17] = rect(x - px(79), px(17), px(36), px(38));
@@ -277,12 +282,22 @@ impl Layout {
             px(28),
             search.bottom - search.top - px(8),
         );
-        b[3] = rect(px(14), px(78), px(92), px(50));
-        b[4] = rect(px(112), px(78), px(88), px(50));
-        b[5] = rect(px(206), px(78), px(88), px(50));
-        b[7] = rect(x - px(122), px(83), px(122), px(34));
-        b[15] = rect(x - px(234), px(83), px(104), px(34));
-        b[14] = rect(x - px(346), px(83), px(104), px(34));
+        // The initial work area and a maximized high-DPI window may both
+        // be narrower than the minimum tracking width for manual resizing.
+        let narrow = w < px(712);
+        let gap = px(if narrow { 6 } else { 8 });
+        let right = if narrow { w - px(10) } else { x };
+        let uninstall = px(if narrow { 96 } else { 122 });
+        let action = px(if w < px(600) {
+            64
+        } else if narrow {
+            92
+        } else {
+            104
+        });
+        b[7] = rect(right - uninstall, px(83), uninstall, px(34));
+        b[15] = rect(b[7].left - gap - action, px(83), action, px(34));
+        b[14] = rect(b[15].left - gap - action, px(83), action, px(34));
         let mut left = b[14].left;
         if w >= px(798) {
             b[13] = rect(x - px(431), px(83), px(77), px(34));
@@ -297,7 +312,17 @@ impl Layout {
         } else {
             px(36)
         };
-        b[19] = rect(left - px(8) - toggle, px(83), toggle, px(34));
+        b[19] = rect(left - gap - toggle, px(83), toggle, px(34));
+        if narrow {
+            let tab = ((b[19].left - px(14)) / 3).min(px(92));
+            for (i, button) in b[3..=5].iter_mut().enumerate() {
+                *button = rect(px(6) + i as i32 * tab, px(78), tab, px(50));
+            }
+        } else {
+            b[3] = rect(px(14), px(78), px(92), px(50));
+            b[4] = rect(px(112), px(78), px(88), px(50));
+            b[5] = rect(px(206), px(78), px(88), px(50));
+        }
         let status = rect(0, h - px(37), w, px(37));
         b[23] = rect(w - px(110), status.top + px(4), px(96), px(29));
         b[24] = rect(w - px(214), status.top + px(4), px(96), px(29));
@@ -318,13 +343,21 @@ impl Layout {
         } else {
             0
         };
-        let amount = (body * 11 / 100).clamp(px(106), px(155));
+        let amount = if body >= px(320) {
+            (body * 11 / 100).clamp(px(106), px(155))
+        } else {
+            0
+        };
         let ver = if body >= px(551) {
             (body * 16 / 100).clamp(px(100), px(240))
         } else {
             0
         };
-        let publisher = (body * 21 / 100).max(px(106));
+        let publisher = if body >= px(420) {
+            (body * 21 / 100).max(px(106))
+        } else {
+            0
+        };
         let columns = [
             0,
             last - date - amount - ver - publisher,
@@ -367,14 +400,24 @@ impl Ui {
         c.fill(r, WHITE);
         c.fill(rect(0, px(72), w, 1), LINE);
         c.icon(self.logo.get(), px(20), px(15), px(42));
-        c.text(
-            "Fox Uninstaller",
-            rect(px(71), 0, px(178), px(71)),
-            &f.title,
-            TEXT,
-            DT_LEFT,
-        );
         let brand = px(71) + c.width("Fox Uninstaller", &f.title);
+        if l.search.left >= brand + px(10) {
+            c.text(
+                "Fox Uninstaller",
+                rect(px(71), 0, l.search.left - px(76), px(71)),
+                &f.title,
+                TEXT,
+                DT_LEFT,
+            );
+        } else if l.search.left >= px(138) {
+            c.text(
+                "卸载狐",
+                rect(px(71), 0, px(60), px(71)),
+                &f.heading,
+                TEXT,
+                DT_LEFT,
+            );
+        }
         if l.search.left > brand + px(90) {
             c.fill(rect(brand + px(15), px(27), 1, px(19)), LINE);
             c.text(
@@ -466,31 +509,39 @@ impl Ui {
         c.fill(l.status, PALE);
         c.fill(rect(0, l.status.top, w, 1), LINE);
         let selected = self.selection_count();
-        let stats = if selected > 1 {
-            format!(
-                "已选 {selected} 个应用     ·     列表共 {} 个应用",
-                model.visible.len()
-            )
-        } else if model.estimated_sizes > 0 {
-            format!(
-                "{} 个应用   ·   已知大小 {}（含 {} 项估算）",
-                model.visible.len(),
-                catalog::size(Some(model.total_kib)),
-                model.estimated_sizes
-            )
-        } else if model.known_sizes > 0 {
-            format!(
-                "{} 个应用   ·   已知大小 {}（{} 项）",
-                model.visible.len(),
-                catalog::size(Some(model.total_kib)),
-                model.known_sizes
-            )
+        let mut stats = if selected > 0 {
+            format!("已选 {selected} / {} 个应用", model.visible.len())
         } else {
             format!("{} 个应用", model.visible.len())
         };
+        let count_len = stats.len();
+        if model.known_sizes > 0 {
+            let size = catalog::size(Some(model.total_kib));
+            let _ = write!(stats, "   ·   列表已知大小 {size}");
+            if model.estimated_sizes > 0 {
+                let _ = write!(stats, "（含 {} 项估算）", model.estimated_sizes);
+            } else {
+                let _ = write!(stats, "（{} 项）", model.known_sizes);
+            }
+        }
+        let note = self.status.borrow();
+        let message = if self.scanning.get() {
+            "正在刷新…"
+        } else if self.running.get() || self.compare_next.get() {
+            note.as_str()
+        } else if self.issue().is_some() {
+            "无法常规卸载，查看详情了解原因"
+        } else {
+            note.as_str()
+        };
         let bar = inset(l.status, px(22), 0);
         let right = w - px(232);
-        let split = (right / 2).max(px(290)).min(right - px(95));
+        // Keep both the checked count and action feedback ahead of the size summary.
+        let mut split = bar.left + c.width(&stats, &f.small) + px(10);
+        if stats.len() > count_len && split + px(6) + c.width(message, &f.small) > right {
+            stats.truncate(count_len);
+            split = bar.left + c.width(&stats, &f.small) + px(10);
+        }
         c.fill(rect(right + px(8), bar.top + px(11), 1, px(15)), LINE);
         c.text(
             &stats,
@@ -502,16 +553,6 @@ impl Ui {
             SOFT,
             DT_LEFT,
         );
-        let note = self.status.borrow();
-        let message = if self.scanning.get() {
-            "正在刷新…"
-        } else if self.running.get() || self.compare_next.get() {
-            note.as_str()
-        } else if self.issue().is_some() {
-            "无法常规卸载，查看详情了解原因"
-        } else {
-            note.as_str()
-        };
         c.text(
             message,
             RECT {
@@ -580,30 +621,23 @@ impl Ui {
                 } else {
                     self.keep_button_state()
                 };
-                let (bg, ink) = if !active {
-                    (PALE, MUTED)
-                } else if kept || hover {
-                    (WARM, ACCENT)
+                let (bg, stroke, ink) = if !active {
+                    (PALE, PALE, MUTED)
+                } else if kept {
+                    (WARM, ACCENT, ACCENT)
+                } else if hover {
+                    (rgb(0xeef0f4), rgb(0xd6dae1), TEXT)
                 } else {
-                    (WHITE, SOFT)
+                    (WHITE, rgb(0xd6dae1), SOFT)
                 };
                 c.fill(r, PALE);
-                c.round(
-                    r,
-                    px(9),
-                    bg,
-                    if active {
-                        if kept || hover { ACCENT } else { rgb(0xd6dae1) }
-                    } else {
-                        PALE
-                    },
-                );
+                c.round(r, px(9), bg, stroke);
                 c.text(label, r, &f.small, ink, DT_CENTER);
             }
             PATHS => {
                 let open = self.sidebar.visible();
                 let (bg, stroke, ink) = if open {
-                    (WARM, WARM, ACCENT)
+                    (WARM, if hover { ACCENT } else { WARM }, ACCENT)
                 } else {
                     (
                         if hover { PALE } else { WHITE },
@@ -691,19 +725,24 @@ impl Ui {
                 c.round(r, px(13), bg, stroke);
                 let font = if id == UNINSTALL { &f.bold } else { &f.regular };
                 let tw = c.width(title, font);
-                let x = (w - tw - px(22)) / 2;
-                if id == FOLDER {
-                    c.folder(x, (h - px(13)) / 2, s, ink, bg);
+                if w < tw + px(30) {
+                    // Keep the action's full label when an icon no longer fits.
+                    c.text(title, r, font, ink, DT_CENTER);
                 } else {
-                    c.text(icon, rect(x, 0, px(16), h), &f.mini, ink, DT_CENTER);
+                    let x = (w - tw - px(22)) / 2;
+                    if id == FOLDER {
+                        c.folder(x, (h - px(13)) / 2, s, ink, bg);
+                    } else {
+                        c.text(icon, rect(x, 0, px(16), h), &f.mini, ink, DT_CENTER);
+                    }
+                    c.text(
+                        title,
+                        rect(x + px(22), 0, tw + px(4), h),
+                        font,
+                        ink,
+                        DT_LEFT,
+                    );
                 }
-                c.text(
-                    title,
-                    rect(x + px(22), 0, tw + px(4), h),
-                    font,
-                    ink,
-                    DT_LEFT,
-                );
             }
             MENU | CLEAR | THEME => {
                 if hover {
@@ -892,7 +931,16 @@ impl Ui {
                 ACCENT,
             );
         }
-        c.checkbox(rect(0, r.top, px(46), h), s, f, selected, false, true);
+        let checkbox = rect(0, r.top, px(46), h);
+        c.checkbox(checkbox, s, f, selected, false, true);
+        // CDRF_SKIPDEFAULT also suppresses the native keyboard cue. Space
+        // leaves focus on the row, independently of whether it is checked.
+        if state & LVIS_FOCUSED != 0
+            && unsafe { GetFocus() } == self.list
+            && send(self.list, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS == 0
+        {
+            c.focus(inset(checkbox, px(10), px(7)));
+        }
         let side = px(24);
         let x = px(49);
         let y = r.top + (h - side) / 2;

@@ -353,6 +353,17 @@ impl Dialog {
         rect(p(21), p(48), r.right - p(136), p(36))
     }
 
+    pub(super) fn focus_lookup_input(&self, lp: LPARAM) -> bool {
+        let area = self.query_box(client(self.hwnd));
+        unsafe {
+            if PtInRect(&area, mouse_point(lp)) == 0 {
+                return false;
+            }
+            SetFocus(self.get(INPUT));
+        }
+        true
+    }
+
     pub(super) fn layout_query(&self, r: RECT) {
         let p = |n| self.scale.get().px(n);
         let area = self.query_box(r);
@@ -470,6 +481,13 @@ impl Dialog {
 
     pub(super) fn lookup_input(&self, value: Input) {
         let input = self.get(INPUT);
+        // A drop starts a new query. Don't leave Enter on the old result's
+        // action or take focus from another window during dialog creation.
+        unsafe {
+            if IsChild(self.hwnd, GetFocus()) != 0 {
+                SetFocus(input);
+            }
+        }
         match value {
             Ok(path) => {
                 if unsafe { SetWindowTextW(input, wide(&path).as_ptr()) } == 0 {

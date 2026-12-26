@@ -311,9 +311,11 @@ fn recovery_size_is_explicit_scoped_to_focus_and_independent_of_checks() {
     assert!(body().contains("无法复核") && body().contains(&sample.record.detail()));
     assert!(d.selected().is_empty() && !d.can_accept());
     d.toggle(1);
+    unsafe { SetFocus(d.get(MEASURE)) };
     d.command(MEASURE);
     let seq = panel.version.load(Ordering::Relaxed);
     assert_eq!(unsafe { IsWindowEnabled(d.get(MEASURE)) }, 0);
+    assert_eq!(unsafe { GetFocus() }, d.get(ROWS));
     send(d.get(ROWS), LB_SETCURSEL, 1, 0);
     d.update_detail();
     panel
@@ -393,6 +395,11 @@ fn reports_keep_old_and_component_rows_read_only_at_each_scale() {
         }
         place(d.hwnd, rect(0, 0, 584, 406));
         d.layout();
+        let mut current = RECT::default();
+        let list = d.get(ROWS);
+        assert_eq!(send(list, LB_GETCURSEL, 0, 0), 3);
+        send(list, LB_GETITEMRECT, 3, &mut current as *mut _ as _);
+        assert!(current.top >= 0 && current.bottom <= client(list).bottom);
         assert!(client(d.get(INPUT)).right > 300 && client(d.get(INFO)).bottom > 100);
         if !dark {
             capture(&d, "lookup-small");
@@ -448,6 +455,23 @@ fn drop_files(hwnd: HWND, names: &[&str]) {
 }
 
 #[test]
+fn query_icon_and_padding_focus_the_edit_without_intercepting_other_clicks() {
+    let ui = Ui::new().unwrap();
+    let d = dialog(&ui);
+    let area = d.query_box(client(d.hwnd));
+    for x in [area.left + 10, area.right - 2] {
+        unsafe { SetFocus(d.get(ROWS)) };
+        let click = |y| send(d.hwnd, WM_LBUTTONDOWN, 1, ((y << 16) | x) as isize);
+        click(area.bottom + 1);
+        assert_eq!(unsafe { GetFocus() }, d.get(ROWS));
+        click((area.top + area.bottom) / 2);
+        assert_eq!(unsafe { GetFocus() }, d.get(INPUT));
+    }
+    drop(d);
+    unsafe { DestroyWindow(ui.hwnd) };
+}
+
+#[test]
 fn native_drop_accepts_a_single_path_and_never_acts_on_multi_drop_or_a_miss() {
     let ui = Ui::new().unwrap();
     ui.update_model(|m| m.replace(apps()), false);
@@ -483,11 +507,15 @@ fn native_drop_accepts_a_single_path_and_never_acts_on_multi_drop_or_a_miss() {
         unsafe { GetWindowLongW(d.hwnd, GWL_EXSTYLE) } as u32 & WS_EX_ACCEPTFILES,
         0
     );
+    unsafe { SetFocus(d.get(ROWS)) };
     drop_files(d.hwnd, &[r"D:\Apps\Harbor\bin\邮件.dll"]);
     wait_for_lookup(&d);
+    assert_eq!(unsafe { GetFocus() }, d.get(INPUT));
     assert_eq!(d.rows.borrow()[0].title, "Harbor Calendar");
     assert!(d.rows.borrow()[0].detail.contains("邮件.dll"));
+    unsafe { SetFocus(d.get(LOCATE)) };
     drop_files(d.hwnd, &[r"D:\Apps\Harbor", r"D:\Apps\Lumen Photo"]);
+    assert_eq!(unsafe { GetFocus() }, d.get(INPUT));
     assert!(d.change_target().is_none());
     assert!(d.rows.borrow()[0].detail.contains("一次只能"));
     let (caption, rows) = render(lookup::sample(

@@ -181,11 +181,35 @@ impl Ui {
         let entry = self.entry();
         let idle = self.idle();
         let stop = self.running.get() && self.queue.borrow().can_stop();
-        let removable = count > 1 || entry.is_some() && self.issue().is_none();
+        let (removable, can_scan) = if count > 1 {
+            let m = self.model.borrow();
+            let mut any = false;
+            let mut uninstall = false;
+            for i in self.indices() {
+                if let Some(item) = m.row(i)
+                    && !item.data.component
+                {
+                    any = true;
+                    if item.issue.is_none() {
+                        uninstall = true;
+                        break;
+                    }
+                }
+            }
+            (uninstall, any)
+        } else {
+            (
+                entry.is_some() && self.issue().is_none(),
+                entry.as_ref().is_some_and(|e| !e.component),
+            )
+        };
         let previewable = idle
             && !self.sidebar.awaiting_refresh.get()
             && entry.as_ref().is_some_and(|e| !e.component);
-        self.sync_preview(previewable);
+        if !previewable {
+            self.cancel_preview_delay();
+        }
+        self.sync_preview(previewable && !self.preview_deferred.get());
         let bar = self.layout.get().status;
         unsafe {
             InvalidateRect(self.hwnd, &bar, 0);
@@ -194,10 +218,7 @@ impl Ui {
             (DETAILS, idle && entry.is_some()),
             (PATHS, previewable),
             (UNINSTALL, stop || idle && removable),
-            (
-                SCAN,
-                idle && (count > 1 || entry.as_ref().is_some_and(|e| !e.component)),
-            ),
+            (SCAN, idle && can_scan),
             (
                 FORCE,
                 idle && entry.as_ref().is_some_and(cleanup::supports_force),
@@ -215,7 +236,11 @@ impl Ui {
             (SELECT_ALL, !self.model.borrow().visible.is_empty()),
         ] {
             unsafe {
-                EnableWindow(self.button(id), on as i32);
+                let button = self.button(id);
+                if !on && GetFocus() == button {
+                    self.focus_content();
+                }
+                EnableWindow(button, on as i32);
             }
         }
         let label = if stop {
@@ -459,7 +484,7 @@ impl Ui {
         let hint = if !self.keep.borrow().paths().is_empty() {
             "保留清单仅约束卸载狐，厂商卸载器仍可能删除数据。请核对命令和重叠路径，取消或结果不明确时停止。"
         } else if overlaps.iter().any(|s| !s.is_empty()) {
-            "部分目录也被其他软件引用。选择标有「路径重叠」的行查看详情。请核对命令，取消或结果不明确时停止。"
+            "部分目录也被其他软件引用。点「仅查看」或用 ↑↓ 核对重叠路径和命令。取消或结果不明确时停止。"
         } else {
             "请核对每个卸载程序的路径和参数。按列表顺序逐个启动，取消、失败或无法确认结果时停止。灰色项将跳过。"
         };
@@ -716,30 +741,13 @@ impl Ui {
                 ClientToScreen(self.list, &mut p);
             }
         } else {
-            let mut hit = LVHITTESTINFO {
-                pt: p,
-                ..Default::default()
-            };
+            let mut at = p;
             unsafe {
-                ScreenToClient(self.list, &mut hit.pt);
+                ScreenToClient(self.list, &mut at);
             }
-            let row = send(
-                self.list,
-                LVM_SUBITEMHITTEST,
-                0,
-                &mut hit as *mut _ as isize,
-            );
-            if row < 0 {
-                return;
-            }
-            if send(
-                self.list,
-                LVM_GETITEMSTATE,
-                row as usize,
-                LVIS_SELECTED as isize,
-            ) == 0
-            {
-                self.select(Some(row as usize));
+            let Some(row) = self.hit_row(at) else { return };
+            if !self.selected_row(row) {
+                self.select(Some(row));
             }
         }
         let entries = self.entries();
@@ -800,9 +808,10 @@ impl Ui {
             }
             KEEP_LIST if self.idle() => self.manage_kept(),
             PATHS | HIDE_PATHS => {
+                let waiting = self.cancel_preview_delay();
                 self.sidebar
                     .collapsed
-                    .set(id == HIDE_PATHS || !self.sidebar.collapsed.get());
+                    .set(id == HIDE_PATHS || !waiting && !self.sidebar.collapsed.get());
                 self.actions();
             }
             COMPARE if self.idle() => self.refresh_list(true),
@@ -817,7 +826,11 @@ impl Ui {
                 let entries = self.last_removed.borrow().clone();
                 self.scan(entries, cleanup::Mode::After);
             }
-            SCAN => self.scan(self.entries(), cleanup::Mode::Preview),
+            SCAN if self.idle() => {
+                let mut entries = self.entries();
+                entries.retain(|e| !e.component);
+                self.scan(entries, cleanup::Mode::Preview);
+            }
             FORCE => {
                 if let Some(entry) = self.entry()
                     && cleanup::supports_force(&entry)
@@ -898,7 +911,7 @@ impl Ui {
             ABOUT => native::notice(
                 self.hwnd,
                 &format!("Fox Uninstaller  {}", env!("CARGO_PKG_VERSION")),
-                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + L　路径反查，也可直接拖入文件或文件夹\nCtrl + I　关联路径预览\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 确认卸载\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n可勾选多项或使用 Ctrl、Shift 批量卸载。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
+                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + L　路径反查，也可直接拖入文件或文件夹\nCtrl + I　关联路径预览\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索或取消选择\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 打开卸载确认\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n再点已选行可取消。勾选多项或用 Ctrl、Shift 多选。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
                 false,
             ),
             _ => {}

@@ -34,6 +34,7 @@ pub(super) struct Sidebar {
     worker: RefCell<Option<Sender<Request>>>,
     entries: RefCell<Option<Arc<Vec<Entry>>>>,
     paths: RefCell<Option<Arc<cleanup::Preview>>>,
+    last_path: RefCell<Option<(usize, String)>>,
     size: Cell<SizeState>,
     error: Cell<Option<&'static str>>,
     cache: RefCell<HashMap<usize, (Arc<cleanup::Preview>, SizeState)>>,
@@ -54,6 +55,7 @@ impl Sidebar {
     pub(super) fn clear_cache(&self) {
         self.cache.borrow_mut().clear();
         self.entries.take();
+        self.last_path.take();
     }
 
     pub(super) fn set_fonts(&self, fonts: &Fonts) {
@@ -136,7 +138,31 @@ impl Ui {
             return;
         }
         side.cancel(self.hwnd);
-        side.paths.take();
+        // A modal dialog also temporarily hides the panel. Remember the
+        // address, since a fresh preview can return rows in a different order.
+        if let Some(paths) = side.paths.take()
+            && let Some(index) = old
+            && !side.list.get().is_null()
+        {
+            let row = send(side.list.get(), LB_GETCURSEL, 0, 0) as usize;
+            side.last_path
+                .replace(paths.paths.get(row).map(|p| (index, p.path.clone())));
+        }
+        if old.is_some() {
+            let focus = unsafe { GetFocus() };
+            if !focus.is_null()
+                && [
+                    side.list.get(),
+                    side.text.get(),
+                    self.button(HIDE_PATHS),
+                    self.button(KEEP_PATH),
+                    self.button(LOOKUP_PATH),
+                ]
+                .contains(&focus)
+            {
+                self.focus_content();
+            }
+        }
         side.error.set(None);
         side.size.set(SizeState::Pending);
         if !side.list.get().is_null() {
@@ -247,7 +273,7 @@ impl Ui {
         {
             self.model.borrow_mut().items[index].set_estimate(size.bytes);
             if self.model.borrow().sort == catalog::Column::Size {
-                self.update_model(Catalog::rebuild, true);
+                self.resort_after_estimate();
             } else {
                 // A late result must not scroll back to the selected row.
                 self.model.borrow_mut().recount_sizes();
@@ -324,7 +350,14 @@ impl Ui {
                         break;
                     }
                 }
-                send(list, LB_SETCURSEL, paths.install_index.unwrap_or(0), 0);
+                let selected = side
+                    .last_path
+                    .take()
+                    .filter(|(index, _)| side.index.get() == Some(*index))
+                    .and_then(|(_, path)| paths.paths.iter().position(|p| p.path == path))
+                    .or(paths.install_index)
+                    .unwrap_or(0);
+                send(list, LB_SETCURSEL, selected, 0);
                 self.path_selected();
             } else {
                 side.error.set(Some("无法创建路径列表"));

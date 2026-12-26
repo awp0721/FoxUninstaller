@@ -125,8 +125,11 @@ pub(super) fn capture_window(hwnd: HWND, controls: impl Iterator<Item = HWND>, t
         DeleteObject(bmp);
         DeleteDC(dc);
         ReleaseDC(hwnd, win_dc);
-        std::fs::create_dir_all("target/previews").unwrap();
-        std::fs::write(format!("target/previews/{tag}-{w}x{h}.rgb"), rgb).unwrap();
+        let dir = std::env::var_os("FOX_CAPTURE_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "target/previews".into());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{tag}-{w}x{h}.rgb")), rgb).unwrap();
     }
 }
 

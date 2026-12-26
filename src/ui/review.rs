@@ -2,6 +2,8 @@
 //! Checking a row is separate from focusing it. Enter on the list never confirms a change.
 use super::*;
 mod changes;
+#[cfg(test)]
+mod interactions;
 mod lookup;
 mod releases;
 pub(super) use lookup::dropped_path;
@@ -383,6 +385,12 @@ impl Dialog {
     fn row_height(&self) -> i32 {
         self.scale.get().px(if self.view.split() { 67 } else { 57 })
     }
+    // Keep a separate click target for inspecting a path without scheduling
+    // that item for uninstall, isolation, restore or permanent removal.
+    fn inspect_area(&self, row: RECT) -> RECT {
+        let w = self.scale.get().px(76);
+        rect(row.right - w, row.top, w, row.bottom - row.top)
+    }
     fn detail_height(&self, height: i32) -> i32 {
         let s = self.scale.get();
         let small = height < s.px(460);
@@ -394,6 +402,28 @@ impl Dialog {
                 (false, false) => 61,
             },
         )
+    }
+    fn resize(&self) {
+        let list = self.get(ROWS);
+        let active = send(list, LB_GETCURSEL, 0, 0);
+        let mut r = RECT::default();
+        let visible = active >= 0
+            && send(list, LB_GETITEMRECT, active as _, &mut r as *mut _ as _) != LB_ERR as isize
+            && r.bottom > 0
+            && r.top < client(list).bottom;
+        self.layout();
+        let height = client(list).bottom;
+        if visible && r.bottom > height {
+            // Keep the details and their row together when shrinking. Leave a
+            // manually scrolled list alone if it was already off screen.
+            let rows = (height / self.row_height()).max(1) as usize;
+            send(
+                list,
+                LB_SETTOPINDEX,
+                (active as usize + 1).saturating_sub(rows),
+                0,
+            );
+        }
     }
     fn layout(&self) {
         let s = self.scale.get();
@@ -457,6 +487,21 @@ impl Dialog {
             self.update_buttons()
         }
     }
+    fn set_all(&self, checked: bool) {
+        for row in self.rows.borrow().iter() {
+            row.checked.set(row.enabled && checked);
+        }
+        self.update_buttons();
+    }
+    fn check_counts(&self) -> (usize, usize) {
+        self.rows
+            .borrow()
+            .iter()
+            .filter(|row| row.enabled)
+            .fold((0, 0), |(checked, total), row| {
+                (checked + usize::from(row.checked.get()), total + 1)
+            })
+    }
     fn update_detail(&self) {
         let i = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
         if let Some(panel) = &self.lookup {
@@ -487,9 +532,9 @@ impl Dialog {
                 SetWindowTextW(self.get(INFO), wide(&value).as_ptr());
             }
         }
+        send(self.get(INFO), EM_SETSEL, 0, 0);
+        send(self.get(INFO), EM_SCROLLCARET, 0, 0);
         if self.view == View::Releases || self.view.link_label().is_some() {
-            send(self.get(INFO), EM_SETSEL, 0, 0);
-            send(self.get(INFO), EM_SCROLLCARET, 0, 0);
             self.update_buttons();
             invalidate(self.hwnd);
         }
@@ -507,11 +552,27 @@ impl Dialog {
                 // release is offered, even if an older row is highlighted.
                 send(self.get(ROWS), LB_GETCURSEL, 0, 0) == 0
             } else {
-                !self.selected().is_empty()
+                self.rows
+                    .borrow()
+                    .iter()
+                    .any(|r| r.enabled && r.checked.get())
             }
     }
     fn update_buttons(&self) {
         let enabled = self.can_accept();
+        if self.has_checks() {
+            let (checked, total) = self.check_counts();
+            let button = self.get(TOGGLE);
+            let label = if total > 0 && checked == total {
+                w!("取消全选")
+            } else {
+                w!("全选")
+            };
+            unsafe {
+                EnableWindow(button, (total > 0) as i32);
+                SetWindowTextW(button, label);
+            }
+        }
         if self.view.link_label().is_some() {
             unsafe {
                 EnableWindow(self.get(LOCATE), self.change_target().is_some() as i32);
@@ -549,15 +610,8 @@ impl Dialog {
                 self.result.set(id)
             }
             TOGGLE if self.has_checks() => {
-                let value = self
-                    .rows
-                    .borrow()
-                    .iter()
-                    .any(|r| r.enabled && !r.checked.get());
-                for row in self.rows.borrow().iter() {
-                    row.checked.set(row.enabled && value)
-                }
-                self.update_buttons();
+                let (checked, total) = self.check_counts();
+                self.set_all(checked < total);
             }
             _ => {}
         }
@@ -636,7 +690,11 @@ impl Dialog {
             let Some(row) = rows.get(d.itemID as usize) else {
                 return;
             };
-            let highlight = d.itemState & ODS_SELECTED != 0;
+            // Native selection identifies the detail pane's current row.
+            // Only the independent check state makes a row actionable.
+            let current = d.itemState & ODS_SELECTED != 0;
+            let checks = self.has_checks();
+            let highlight = if checks { row.checked.get() } else { current };
             c.fill(r, if highlight { WARM } else { WHITE });
             if self.view.split() {
                 self.draw_change(&c, &f, row, r, d.itemState);
@@ -646,8 +704,15 @@ impl Dialog {
                 self.draw_release(&c, &f, row, r, d.itemState);
                 return;
             }
-            let x = if self.primary.is_none() { p(13) } else { p(43) };
-            if self.primary.is_some() {
+            let x = if checks { p(43) } else { p(13) };
+            let mut end = r.right;
+            if checks {
+                if current {
+                    c.fill(
+                        rect(r.left, r.top + p(9), p(3), r.bottom - r.top - p(18)),
+                        MUTED,
+                    );
+                }
                 c.checkbox(
                     rect(0, r.top, p(43), r.bottom - r.top),
                     s,
@@ -655,47 +720,52 @@ impl Dialog {
                     row.checked.get(),
                     false,
                     row.enabled,
-                )
+                );
+                let area = self.inspect_area(r);
+                end = area.left;
+                c.fill(rect(end, r.top + p(15), 1, r.bottom - r.top - p(30)), LINE);
+                c.text("仅查看", area, &f.regular, SOFT, DT_CENTER);
             }
-            let fg = if !row.enabled && self.primary.is_some() {
-                MUTED
-            } else {
-                TEXT
-            };
+            let fg = if !row.enabled && checks { MUTED } else { TEXT };
             c.text(
                 &row.title,
-                rect(x, r.top + p(5), r.right - x - p(12), p(24)),
+                rect(x, r.top + p(5), end - x - p(12), p(24)),
                 &f.bold,
                 fg,
                 DT_LEFT,
             );
             c.text(
                 &row.detail.replace(['\n', '\r'], "  "),
-                rect(x, r.top + p(28), r.right - x - p(12), p(22)),
+                rect(x, r.top + p(28), end - x - p(12), p(22)),
                 &f.small,
                 SOFT,
                 DT_LEFT,
             );
             c.fill(rect(x, r.bottom - 1, r.right - x - p(10), 1), LINE);
+            if d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0 {
+                c.focus(inset(r, p(4), p(3)));
+            }
             return;
         }
         c.fill(r, WHITE);
         let enabled = d.itemState & ODS_DISABLED == 0;
         let down = d.itemState & ODS_SELECTED != 0;
         if d.CtlID == TOGGLE {
-            let selected = self.selected().len();
-            let total = self.rows.borrow().iter().filter(|r| r.enabled).count();
+            let (selected, total) = self.check_counts();
+            let all = selected > 0 && selected == total;
             c.checkbox(
                 rect(0, 0, p(28), r.bottom),
                 s,
                 &f,
-                selected > 0 && selected == total,
+                all,
                 selected > 0 && selected < total,
                 total > 0,
             );
             c.text(
                 &if r.right < p(150) {
                     format!("{selected} / {total}")
+                } else if all {
+                    format!("取消全选   ·   {selected} / {total}")
                 } else {
                     format!("全选   ·   已选 {selected} / {total}")
                 },
@@ -785,13 +855,22 @@ impl Dialog {
         }
         let focus = unsafe { GetFocus() };
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
-        if self.view == View::Lookup && self.lookup_key(m.wParam as u16, focus, ctrl) {
+        let key = m.wParam as u16;
+        if m.lParam & (1 << 30) != 0
+            && (key == VK_RETURN || (key == VK_SPACE && focus == self.get(ROWS)))
+        {
             return true;
         }
-        match m.wParam as u16 {
+        if self.view == View::Lookup && self.lookup_key(key, focus, ctrl) {
+            return true;
+        }
+        match key {
             VK_ESCAPE => self.command(CANCEL),
             VK_SPACE if focus == self.get(ROWS) => {
-                self.toggle(send(focus, LB_GETCURSEL, 0, 0) as usize)
+                self.toggle(send(focus, LB_GETCURSEL, 0, 0) as usize);
+            }
+            VK_A if ctrl && focus == self.get(ROWS) && self.has_checks() => {
+                self.set_all(true);
             }
             VK_A if ctrl && focus == self.get(INFO) => {
                 send(focus, EM_SETSEL, 0, -1);
@@ -885,14 +964,35 @@ unsafe extern "system" fn list_proc(
             let ptr = GetWindowLongPtrW(GetParent(h), GWLP_USERDATA) as *const Dialog;
             if !ptr.is_null() {
                 let dialog = &*ptr;
-                let gutter = (lp as i16 as i32) < dialog.scale.get().px(43);
-                if dialog.has_checks() && (gutter || msg == WM_LBUTTONDBLCLK) {
-                    let hit = send(h, LB_ITEMFROMPOINT, 0, lp);
-                    if (hit >> 16) == 0 && (!gutter || msg == WM_LBUTTONDOWN) {
-                        let index = (hit & 65535) as usize;
-                        SetFocus(h);
-                        send(h, LB_SETCURSEL, index, 0);
-                        dialog.update_detail();
+                let point = mouse_point(lp);
+                let hit = send(h, LB_ITEMFROMPOINT, 0, lp);
+                let index = (hit & 65535) as usize;
+                let mut row = RECT::default();
+                // LB_ITEMFROMPOINT can indicate the nearest item even when
+                // there is empty space between the last item and the border.
+                if hit >> 16 != 0
+                    || send(h, LB_GETITEMRECT, index, &mut row as *mut _ as isize)
+                        == LB_ERR as isize
+                    || PtInRect(&row, point) == 0
+                {
+                    return 0;
+                }
+                if dialog.has_checks() {
+                    // WM_LBUTTONDBLCLK replaces the second WM_LBUTTONDOWN.
+                    // Each press switches the row once, never confirms it.
+                    let top = send(h, LB_GETTOPINDEX, 0, 0);
+                    SetFocus(h);
+                    if send(h, LB_SETCURSEL, index, 0) == LB_ERR as isize {
+                        return 0;
+                    }
+                    // LB_SETCURSEL scrolls a partially visible last row into
+                    // view. Keep the pointer over the same item for a second
+                    // click. Keyboard navigation still scrolls normally.
+                    if top >= 0 && send(h, LB_GETTOPINDEX, 0, 0) != top {
+                        send(h, LB_SETTOPINDEX, top as usize, 0);
+                    }
+                    dialog.update_detail();
+                    if PtInRect(&dialog.inspect_area(row), point) == 0 {
                         dialog.toggle(index);
                     }
                     return 0;
@@ -934,6 +1034,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = d.row_height() as u32;
                 1
             }
+            WM_LBUTTONDOWN if d.view == View::Lookup && d.focus_lookup_input(lp) => 0,
             WM_DROPFILES if d.view == View::Lookup => {
                 d.lookup_input(dropped_path(wp));
                 0
@@ -953,7 +1054,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     }
                 } else if id == ROWS && code == LBN_SELCHANGE {
                     d.update_detail()
-                } else if code == BN_CLICKED {
+                } else if code == BN_CLICKED || (id == TOGGLE && code == BN_DBLCLK) {
                     d.command(id)
                 }
                 0
@@ -972,7 +1073,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 0
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
-                d.layout();
+                d.resize();
                 0
             }
             WM_CLOSE | WM_DESTROY => {
