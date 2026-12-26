@@ -26,7 +26,7 @@ try {
     if ($check.ExitCode -ne 0) { throw "The self-test failed (exit $($check.ExitCode))." }
 
     if ($TestLaunch) {
-        & (Join-Path $PSScriptRoot 'test-launch.ps1') -Path $exe.FullName -TestSelection -TestComparison -TestReceipts -TestLookup
+        & (Join-Path $PSScriptRoot 'test-launch.ps1') -Path $exe.FullName -TestSelection -TestComparison -TestReceipts -TestLookup -TestLedger
     }
 
     $dist = Join-Path $project 'dist'

@@ -24,6 +24,7 @@
 | 需要做什么 | 操作 |
 | --- | --- |
 | 查找软件 | 搜索名称、发布者或版本。多个关键词用空格分隔。点击表头排序，点击标签切换安装范围。 |
+| 软件装在其他盘，C 盘却越来越满 | 点击底栏「空间账本」或按 Ctrl + S，选择 C 盘并勾选「仅跨盘」。记录一次后，下次可以按增长排序。 |
 | 想知道文件和哪些软件有关 | 把一个文件、文件夹或本地快捷方式拖到主窗口。也可按 Ctrl + L 粘贴完整路径，或在路径预览侧栏点「反查此项」。 |
 | 看安装前后有哪些变化 | 安装前按 Ctrl + D，选择「记录当前清单」。安装后按 F5 对比，重启后用 Ctrl + D。 |
 | 查看关联路径 | 单选应用后，右侧显示安装目录、关联目录和注册表项的匹配依据。点击一项可在下方复制完整路径。用「路径预览」或 Ctrl + I 收起或展开。 |
@@ -44,6 +45,30 @@
 
 结果未确认的项目不会自动扫描残留。请等卸载操作完成，按 F5 刷新，再从菜单选择「重新扫描上次卸载的残留」。部分卸载器会把工作交给进程组外的服务，清理前请核实实际进度。
 
+## 空间账本
+
+想找出最近哪个软件让 C 盘多占了几个 GB？按 **Ctrl + S** 打开空间账本，统计结束后点「记录本次」。过一段时间重新统计，选择 C 盘，切到「按增长」。左边是软件排行，右边会把变化分到具体目录。点一行可复制完整路径、查看匹配原因或继续反查。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/ledger-dark.png">
+  <img src="assets/ledger.png" alt="虚构数据示例。Atlas Studio 的程序位于 E 盘，增长主要来自 C 盘的同名数据目录">
+</picture>
+
+- **选择范围。** 勾选了软件就只统计所选项，否则统计主列表当前的搜索结果。系统组件不参与统计。首次加载不读空间记录、不扫描目录。关闭账本会停止未完成的统计。在同一主窗口再次查看同一批软件时，账本可复用最近一次完成的结果。在账本里按 F5 会保留筛选和排序并重新统计，刷新主列表会丢弃缓存。
+- **按盘查看。** 橙色表示核实到的程序目录，绿色表示应用数据位置下的同名目录。左侧横条长度按当前最大软件的占用等比绘制。勾选「仅跨盘」只看在不同盘符上都统计到完整目录的软件。选择某个盘符后，合计、排行和明细仅计算该盘，软件行仍列出涉及的盘符。
+- **看懂数字。** 同名目录可能含有缓存、存档或个人文件，匹配名称不能证明归属。账本列出文件的逻辑大小，不使用厂商登记大小凑数。不同目录可能含有同一文件的硬链接，压缩、稀疏文件等也会影响实际占用。这里的数字不能用来预测卸载会释放多少空间。
+- **单独统计大型软件。** 多款软件一起统计时，每个目录最多统计 3 秒、10 万项。大型游戏如果超时，点「定位软件」后按 Ctrl + S。账本只统计这一款时，每个目录上限为 20 秒、50 万项，底栏会显示当前软件已检查的文件和目录数。两种方式最多深入 64 层。
+- **处理未计入的目录。** 跳过链接、离线文件、隔离项或达到限制时会注明原因。重叠或统计不完整的目录不计入合计和增长。整批统计最多运行约 2 分钟，可以随时停止。中断后能看已完成的项目，可缩小范围重试，不能保存半份记录。
+- **对比增长。** 上次和本次均完整统计，且软件登记标识、路径、目录类型和物理目录标识都一致，才计算差值。软件变化量是可比目录的差值合计。新出现、迁移或同名重建的目录不会直接算作增长。账本不会改写安装登记，也不会把统计到的目录加入清理范围。「卸载预检」会按原有规则重新核对。
+- **保存与清除。** 仅在手动确认后保存一份记录，包括本次软件范围内所有磁盘的完整目录，不受账本内的显示筛选影响。记录包含时间、登记标识、目录路径、类型、标识和字节数，不含文件列表、文件内容或卸载命令。通过当前 Windows 账户的 DPAPI 加密，保存在 `HKCU\Software\FoxUninstaller` 的 `SpaceBaseline` 值中，上限 1 MiB。点击「更新记录」确认替换，或点「清除记录」删除，不影响安装对比和卸载回执。
+
+<details>
+<summary>查看只统计 C 盘的跨盘软件示例</summary>
+
+![筛选 C 盘和跨盘软件后，查看同名数据目录各自的增长](assets/ledger-cross.png)
+
+</details>
+
 ## 路径反查
 
 发现一个陌生的 DLL，或者想知道哪些软件登记过某个目录？拖入一个文件或文件夹，或在主搜索框粘贴带盘符的完整路径后按 Enter。也可以点击右下角「路径反查」或按 Ctrl + L，在同一窗口连续查询。
@@ -51,6 +76,7 @@
 - **先看匹配原因。** 「文件引用」表示登记的图标或卸载程序直接指向这个文件。「目录内」表示文件位于登记的安装目录中。「同名线索」只表示常用位置下有同名路径。多项匹配时可逐项查看，再选择「在列表中定位」或「卸载预检」。
 - **再看记录时间。** 反查使用上次刷新的完整软件列表，不受搜索词和范围筛选影响。若保存过安装清单，还会比对当时登记的安装位置。旧清单和只读组件不提供卸载操作。刚安装或移除软件后，可先按 F5 刷新。
 - **查找文件夹留下来的原因。** 如果某次卸载回执记录过这个目录或它的上级目录，结果还会列出相关处理明细，例如手动保留、目录重叠或后来恢复。点击「查看卸载回执」可核对当时的整次操作。即使没有安装清单也可以查回执。目录可能已被其他软件重新使用。
+- **核对迁移后的游戏。** 查询 `steamapps\common` 下的目录或文件时，还会核对 Steam 本地安装清单，识别移到其他库的游戏。
 - **匹配无法证明文件归属。** 过时的登记可能仍会命中，绿色软件也可能完全没有登记。未找到匹配不代表可以删除。反查只在本机按需进行，不保存查询历史、不启动文件、不扫描整盘。
 
 支持不超过 1 MiB、含本地目标路径的 Windows `.lnk` 文件。只读取快捷方式里记录的目标，忽略参数，不运行或追踪目标。网络位置、嵌套快捷方式及无法识别的格式请改用本地目标的完整路径。拖放受 Windows 权限限制时也可以粘贴路径。
@@ -189,6 +215,7 @@ Steam 游戏换库后，卸载登记的路径可能已经过时。查看详情�
 | Ctrl + F / Esc | 聚焦搜索框 / 清空搜索。搜索为空时取消选择，在弹窗中关闭清单 |
 | Ctrl + I | 切换关联路径预览 |
 | Ctrl + L | 打开路径反查，或在反查窗口选中路径重新输入 |
+| Ctrl + S | 查看已选软件或当前筛选结果的空间账本。在账本中按 F5 重新统计，选中软件按 Enter 定位，选中目录按 Enter 反查 |
 | Ctrl + D | 记录安装前清单或与已保存的清单对比 |
 | Ctrl + H | 打开卸载回执。焦点在左侧回执列表时，按 Ctrl + C 复制当前回执 |
 | F5 | 刷新软件列表，记录后的首次手动刷新也会显示对比结果 |
@@ -215,9 +242,9 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 .\scripts\release.ps1
 ```
 
-脚本将通过检查的 EXE 复制到 `dist\FoxUninstaller.exe`。加 `-Versioned` 可改为输出到对应版本的子目录，例如 `dist\v0.5.2\FoxUninstaller.exe`。对单文件运行 `--check` 跳过提权请求，在内存中绘制首次加载画面和软件列表，并检查窗口与图标资源。返回码 0 表示通过。
+脚本将通过检查的 EXE 复制到 `dist\FoxUninstaller.exe`。加 `-Versioned` 可改为输出到对应版本的子目录，例如 `dist\v0.6.0\FoxUninstaller.exe`。对单文件运行 `--check` 跳过提权请求，在内存中绘制首次加载画面和软件列表，并检查窗口与图标资源。返回码 0 表示通过。
 
-发布前建议在交互式 Windows 桌面上运行 `.\scripts\release.ps1 -TestLaunch`。它会用 `--no-elevate` 显示真实窗口，等列表加载完毕，验证搜索、清空搜索、点软件行和复选框选中再取消、滚动到末页再返回、查看回执、安装对比、反查随机测试路径和正常退出。只需复测已构建的程序时，可运行 `.\scripts\test-launch.ps1 -TestSelection -TestComparison -TestReceipts -TestLookup`。使用版本子目录时加 `-Path .\dist\v0.5.2\FoxUninstaller.exe`。该检查只操作它自己启动的窗口，不保存清单、不复制回执，也不执行卸载或恢复。
+发布前建议在交互式 Windows 桌面上运行 `.\scripts\release.ps1 -TestLaunch`。它会用 `--no-elevate` 显示真实窗口，等列表加载完毕，验证搜索、清空搜索、点软件行和复选框选中再取消、滚动到末页再返回、查看回执、安装对比、反查随机测试路径、查看所选软件的空间账本和正常退出。只需复测已构建的程序时，可运行 `.\scripts\test-launch.ps1 -TestSelection -TestComparison -TestReceipts -TestLookup -TestLedger`。使用版本子目录时加 `-Path .\dist\v0.6.0\FoxUninstaller.exe`。该检查只操作它自己启动的窗口，不保存清单或空间记录、不复制回执，也不执行卸载或恢复。
 
 测试对真实卸载信息只读。写入测试使用项目 `target` 下的独立目录和以随机标识命名的临时 HKCU 注册表项，进程测试只启动测试程序自身作为模拟卸载器。目录链接测试可使用 Windows PowerShell 在测试目录中建立联接。可选的全列表只读检查仅打印汇总数字。
 
@@ -225,6 +252,13 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 cargo test --locked --target x86_64-pc-windows-msvc desktop_scan_coverage -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc desktop_snapshot_compatibility -- --ignored --nocapture
 cargo test --locked --target x86_64-pc-windows-msvc desktop_lookup_coverage -- --ignored --nocapture
+cargo test --release --locked --target x86_64-pc-windows-msvc desktop_space_coverage -- --ignored --nocapture
+```
+
+核对已移动的 Steam 游戏时，在当前 PowerShell 进程把 `FOX_TEST_STEAM_ID` 和 `FOX_TEST_STEAM_DIR` 分别设为游戏 ID 和当前游戏目录的完整路径。下列测试会核对安装清单、路径预览、空间账本和反查结果，不启动 Steam 或游戏。
+
+```powershell
+cargo test --release --locked --target x86_64-pc-windows-msvc verify_local_game_folder_and_preview_without_launching_anything -- --ignored --nocapture
 ```
 
 可用 `cargo test --locked --target x86_64-pc-windows-msvc native_shortcut_uses_a_local_target_not_the_icon_or_arguments -- --ignored` 单独验证 Windows 快捷方式。测试通过 PowerShell 创建指向临时文本文件的快捷方式，读取后移除测试文件，不启动快捷方式。
@@ -240,6 +274,7 @@ cargo test --locked --target x86_64-pc-windows-msvc github_release_round_trip_re
 - `src/registry.rs`、`src/catalog.rs` 负责枚举、过滤和排序。`src/command.rs`、`src/native.rs`、`src/native/process.rs` 与 `src/batch.rs` 负责解析、确认、进程跟踪和顺序执行。
 - `src/cleanup/` 包含匹配规则、文件和注册表隔离、恢复清单及测试。`src/ui/` 实现原生窗口、虚拟列表、主题与操作清单。
 - `src/cleanup/lookup.rs` 及其子模块负责反查、快捷方式读取和隔离目录核对。`src/ui/review/lookup.rs` 负责结果展示和按需估算。
+- `src/cleanup/space.rs` 与 `src/cleanup/space/` 负责空间账本的目录核对、去重与记录。`src/ui/ledger.rs` 和 `src/ui/ledger/` 负责统计进度、筛选、排行与目录明细。
 - `src/update/` 负责 GitHub 发布信息、WinHTTP 下载、校验、备份和更新。发布时应同步 Cargo 与 Windows 版本资源，在 `CHANGELOG.md` 最上方增加当前版本，使用 `v主版本.次版本.修订号` 标签并上传同名 EXE。
 - `assets/` 包含已生成的图标和嵌入资源。只有重新从 SVG 生成 ICO 时才需要 Node.js 和 sharp。
 

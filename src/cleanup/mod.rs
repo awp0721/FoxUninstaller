@@ -8,6 +8,7 @@ pub(crate) mod lookup;
 mod preview;
 mod rules;
 mod shared;
+pub(crate) mod space;
 #[cfg(test)]
 mod tests;
 mod vault;
@@ -127,6 +128,9 @@ pub struct Preview {
     pub stale: bool,
     pub install_index: Option<usize>,
     install: Option<(PathBuf, Stamp)>,
+    // Only collected for on-demand space reports. Never infer folder types
+    // or identities from the localized sidebar strings.
+    related: Vec<(PathBuf, Stamp)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

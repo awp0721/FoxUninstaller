@@ -1,12 +1,12 @@
 use super::*;
 use std::thread;
 
-struct Menu(HMENU);
+pub(super) struct Menu(HMENU);
 impl Menu {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(unsafe { CreatePopupMenu() })
     }
-    fn add(&self, id: u32, label: &str, flags: u32) {
+    pub(super) fn add(&self, id: u32, label: &str, flags: u32) {
         unsafe {
             AppendMenuW(self.0, flags, id as usize, wide(label).as_ptr());
         }
@@ -22,7 +22,7 @@ impl Menu {
             std::mem::forget(child);
         }
     }
-    fn show(&self, owner: HWND, point: POINT, right: bool) -> u32 {
+    pub(super) fn show(&self, owner: HWND, point: POINT, right: bool) -> u32 {
         unsafe {
             TrackPopupMenu(
                 self.0,
@@ -129,6 +129,7 @@ impl Ui {
                     let n = scan.items.len();
                     self.skipped.set(scan.skipped);
                     self.sidebar.clear_cache();
+                    self.ledger.take();
                     self.sidebar.awaiting_refresh.set(false);
                     self.scanning.set(false);
                     self.icons.replace((0..n).map(|_| None).collect());
@@ -252,6 +253,7 @@ impl Ui {
             ),
             (REFRESH, idle),
             (COMPARE, idle),
+            (LEDGER, idle),
             (RECOVER, idle),
             (RECEIPTS, idle),
             (LOOKUP, idle),
@@ -668,6 +670,7 @@ impl Ui {
     fn options(&self) {
         let menu = Menu::new();
         let idle = if self.idle() { 0 } else { MF_GRAYED };
+        menu.add(LEDGER, "空间账本…\tCtrl+S", idle);
         menu.add(LOOKUP, "路径反查…\tCtrl+L", idle);
         menu.add(RECEIPTS, "卸载回执…\tCtrl+H", idle);
         let flags = if self.model.borrow().show_components {
@@ -833,6 +836,7 @@ impl Ui {
         };
         add(DETAILS, "软件详情\tEnter");
         add(FOLDER, "打开安装目录");
+        add(LEDGER, "所选软件的空间账本…\tCtrl+S");
         menu.line();
         add(SCAN, "卸载预检…");
         add(FORCE, "强制卸载…");
@@ -880,6 +884,7 @@ impl Ui {
                 self.actions();
             }
             COMPARE if self.idle() => self.refresh_list(true),
+            LEDGER if self.idle() => self.open_ledger(),
             CLEAR_COMPARISON if self.idle() => self.clear_comparison(),
             REFRESH => self.refresh_list(self.compare_next.get()),
             SELECT_ALL => self.select_all(true),
@@ -966,7 +971,7 @@ impl Ui {
             ABOUT => native::notice(
                 self.hwnd,
                 &format!("Fox Uninstaller  {}", env!("CARGO_PKG_VERSION")),
-                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + L　路径反查，也可直接拖入文件或文件夹\nCtrl + I　关联路径预览\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索或取消选择\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 打开卸载确认\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n再点已选行可取消。勾选多项或用 Ctrl、Shift 多选。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
+                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + L　路径反查，也可直接拖入文件或文件夹\nCtrl + I　关联路径预览\nCtrl + S　空间账本，统计所选软件或当前列表\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索或取消选择\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 打开卸载确认\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n再点已选行可取消。勾选多项或用 Ctrl、Shift 多选。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
                 false,
             ),
             _ => {}

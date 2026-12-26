@@ -230,6 +230,30 @@ fn evidence(query: &str, app: &Entry, roots: &Roots) -> Vec<Evidence> {
     if let Some(item) = app.location.as_deref().and_then(|p| install(query, p)) {
         matches.push(item);
     }
+    // A game that moved libraries can be measured at a path no longer
+    // mentioned by the Windows registration. Only consult Steam for queries
+    // inside a game library; ordinary reverse lookups stay registry-only.
+    if query.contains(r"\steamapps\common\")
+        && !app.component
+        && crate::native::is_steam_game(app)
+        && let Some(game) = crate::native::steam_install(app)
+        && let dir = rules::reference_path(&game)
+        && rules::below(&dir, query)
+        && app
+            .location
+            .as_deref()
+            .is_none_or(|p| rules::reference_path(p) != dir)
+    {
+        matches.push(Evidence {
+            kind: if query == dir {
+                Kind::Install
+            } else {
+                Kind::Inside
+            },
+            reason: "Steam 当前游戏库的安装清单",
+            path: game.display().to_string(),
+        });
+    }
     let binaries = [
         (
             command::plan(app).ok().map(|p| p.file),

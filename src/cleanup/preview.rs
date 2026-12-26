@@ -15,17 +15,35 @@ pub fn preview(entry: &Entry, all: &[Entry], cancelled: &impl Fn() -> bool) -> O
     if entry.component {
         return Some(Preview::default());
     }
+    let guard = Guard::new(all.iter().take_while(|_| !cancelled()));
+    if cancelled() {
+        return None;
+    }
+    indexed(entry, &Roots::system(), &guard, false, cancelled)
+}
+
+// A space report can share the catalog index and known folders across entries.
+// It never needs to open application settings keys.
+pub(super) fn indexed(
+    entry: &Entry,
+    roots: &Roots,
+    guard: &Guard,
+    folders_only: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Preview> {
+    if cancelled() {
+        return None;
+    }
+    if entry.component {
+        return Some(Preview::default());
+    }
     if !registry::unchanged(entry) {
         return Some(Preview {
             stale: true,
             ..Default::default()
         });
     }
-    let guard = Guard::new(all.iter().take_while(|_| !cancelled()));
-    if cancelled() {
-        return None;
-    }
-    let mut preview = collect(entry, &Roots::system(), &guard, cancelled)?;
+    let mut preview = collect(entry, roots, guard, folders_only, cancelled)?;
     if !cancelled()
         && let Some(game) = crate::native::steam_install(entry)
     {
@@ -74,7 +92,7 @@ pub fn preview(entry: &Entry, all: &[Entry], cancelled: &impl Fn() -> bool) -> O
 
 // A registered command or icon may point at a missing file. Infer a directory
 // only from an existing EXE in a folder already accepted by the matching rules.
-fn contains_binary(dir: &Path, bin: &Path) -> bool {
+pub(super) fn contains_binary(dir: &Path, bin: &Path) -> bool {
     let (Some(parent), Some(name)) = (bin.parent(), bin.file_name()) else {
         return false;
     };
@@ -93,6 +111,7 @@ fn collect(
     entry: &Entry,
     roots: &Roots,
     guard: &Guard,
+    folders_only: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Option<Preview> {
     let mut preview = Preview::default();
@@ -115,6 +134,9 @@ fn collect(
         if cancelled() {
             return None;
         }
+        if folders_only && matches!(target, Target::Key(_)) {
+            continue;
+        }
         let stamp = match target.probe(&mut cache) {
             Ok(stamp) => stamp,
             Err(e) => {
@@ -131,6 +153,8 @@ fn collect(
                 let binary = !registered && binaries.iter().any(|bin| contains_binary(dir, bin));
                 if registered || (location.is_none() && binary) {
                     installs.push((preview.paths.len(), dir.clone(), stamp));
+                } else if folders_only && !binary {
+                    preview.related.push((dir.clone(), stamp));
                 }
                 if registered {
                     ("安装目录", "与登记的安装位置一致")
@@ -219,7 +243,7 @@ mod tests {
         let roots = Roots {
             folders: vec![(apps, true), (data, true)],
         };
-        let inspect = |e: &Entry| collect(e, &roots, &Guard::default(), &|| false).unwrap();
+        let inspect = |e: &Entry| collect(e, &roots, &Guard::default(), false, &|| false).unwrap();
         let mut entry = fixture(&name, "", "", None, true);
         let exe = install.join("remove.exe");
         entry.command = format!("\"{}\"", exe.display());
@@ -249,7 +273,7 @@ mod tests {
         let mut other = fixture("Other", "", "", None, true);
         other.location = Some(install.join("OtherPlugin"));
         let guard = Guard::new(std::iter::once(&other));
-        let shared = collect(&entry, &roots, &guard, &|| false).unwrap();
+        let shared = collect(&entry, &roots, &guard, false, &|| false).unwrap();
         assert!(shared.install_index.is_none());
         assert_eq!(shared.paths.len(), 2);
         assert!(matches!(shared.paths[0].policy, PathPolicy::Shared));

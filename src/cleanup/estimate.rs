@@ -3,7 +3,7 @@ use super::{Stamp, files, is_isolated};
 use std::{
     fs::{self, ReadDir},
     os::windows::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -12,8 +12,41 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const MAX_DEPTH: usize = 64;
-const MAX_ENTRIES: usize = 100_000;
-const MAX_TIME: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Limits {
+    time: Duration,
+    entries: usize,
+}
+
+// Allow extra work only when the user opens a report for a single app.
+// The sidebar, recovery, reverse lookup and multi-app reports stay bounded.
+pub(super) const QUICK: Limits = Limits {
+    time: Duration::from_secs(3),
+    entries: 100_000,
+};
+pub(super) const SINGLE_APP: Limits = Limits {
+    time: Duration::from_secs(20),
+    entries: 500_000,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Incomplete {
+    Time,
+    Entries,
+    Skipped(&'static str),
+}
+
+impl Incomplete {
+    pub(super) fn explanation(self, limits: Limits) -> String {
+        match self {
+            Self::Skipped(reason) => reason.into(),
+            Self::Time => format!("达到单目录 {} 秒上限。", limits.time.as_secs()),
+            Self::Entries => format!("达到单目录 {} 万项上限。", limits.entries / 10_000),
+        }
+    }
+}
+
 const SKIP: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_SYSTEM
     | FILE_ATTRIBUTE_OFFLINE
@@ -26,20 +59,50 @@ pub struct Estimate {
     pub complete: bool,
 }
 
-// Re-open each component without following reparse points. Pin the chain only
-// while opening this enumeration, never across the walk or a cancellation check.
-fn open(path: &Path, depth: usize, expected: &Stamp) -> Option<ReadDir> {
-    let parents = files::parents(path).ok()?;
+// Windows directory enumeration is handle-based. Open small groups of direct
+// siblings under one verified parent chain. Pins never live across a recursion,
+// a cancellation callback, or the processing of a directory's contents.
+const SIBLINGS: usize = 8;
+
+fn open(path: &Path, root: Option<&Stamp>) -> Option<ReadDir> {
     let folder = files::dir(path, false, true).ok()?;
-    let root = std::iter::once(&folder)
-        .chain(parents.iter().rev())
-        .nth(depth)?;
-    if files::stamp(root).ok()? != *expected
-        || folder.metadata().ok()?.file_attributes() & SKIP != 0
+    if folder.metadata().ok()?.file_attributes() & SKIP != 0 {
+        return None;
+    }
+    if let Some(expected) = root
+        && files::stamp(&folder).ok()? != *expected
     {
         return None;
     }
     fs::read_dir(path).ok()
+}
+
+fn open_siblings(
+    children: &[PathBuf],
+    depth: usize,
+    expected: &Stamp,
+    stack: &mut Vec<(ReadDir, usize)>,
+) -> bool {
+    let Ok(parents) = files::parents(&children[0]) else {
+        return false;
+    };
+    let Some(root) = parents.iter().rev().nth(depth) else {
+        return false;
+    };
+    if files::stamp(root).ok().as_ref() != Some(expected) {
+        return false;
+    }
+    let mut complete = true;
+    for child in children {
+        if child.parent() == children[0].parent()
+            && let Some(dir) = open(child, None)
+        {
+            stack.push((dir, depth + 1));
+        } else {
+            complete = false;
+        }
+    }
+    complete
 }
 
 pub(super) fn measure(
@@ -47,10 +110,20 @@ pub(super) fn measure(
     expected: &Stamp,
     cancelled: &impl Fn() -> bool,
 ) -> Option<Estimate> {
+    detailed(path, expected, QUICK, cancelled, &mut |_| {}).map(|(size, _)| size)
+}
+
+pub(super) fn detailed(
+    path: &Path,
+    expected: &Stamp,
+    limits: Limits,
+    cancelled: &impl Fn() -> bool,
+    visited: &mut dyn FnMut(usize),
+) -> Option<(Estimate, Option<Incomplete>)> {
     if path.file_name()?.to_str().is_some_and(is_isolated) {
         return None;
     }
-    walk(path, expected, cancelled)
+    walk(path, expected, limits, cancelled, visited)
 }
 
 // Only a journal record can name an isolated root. Its revision may have
@@ -70,66 +143,104 @@ pub(super) fn measure_isolation(
     if stamp.identity != record.stamp.identity {
         return None;
     }
-    walk(&path, &stamp, cancelled)
+    walk(&path, &stamp, QUICK, cancelled, &mut |_| {}).map(|(size, _)| size)
 }
 
-fn walk(path: &Path, expected: &Stamp, cancelled: &impl Fn() -> bool) -> Option<Estimate> {
+fn walk(
+    path: &Path,
+    expected: &Stamp,
+    limits: Limits,
+    cancelled: &impl Fn() -> bool,
+    visited: &mut dyn FnMut(usize),
+) -> Option<(Estimate, Option<Incomplete>)> {
+    use Incomplete::Skipped;
     if cancelled() || !crate::command::local_drive(path) || path.components().count() < 3 {
         return None;
     }
     let start = Instant::now();
-    let mut stack = vec![open(path, 0, expected)?];
-    let mut remaining = MAX_ENTRIES;
-    let mut size = Estimate {
-        bytes: 0,
-        complete: true,
+    let first = {
+        let _pins = files::parents(path).ok()?;
+        open(path, Some(expected))?
     };
-    while let Some(dir) = stack.last_mut() {
+    let mut stack = vec![(first, 0)];
+    let mut remaining = limits.entries;
+    let mut pending = 0;
+    let mut bytes = 0u64;
+    let mut partial = None;
+    let mut children = Vec::with_capacity(SIBLINGS);
+    'walk: while let Some((mut dir, depth)) = stack.pop() {
+        children.clear();
+        for next in dir.by_ref() {
+            if cancelled() {
+                return None;
+            }
+            if remaining == 0 || start.elapsed() >= limits.time {
+                partial = Some(if remaining == 0 {
+                    Incomplete::Entries
+                } else {
+                    Incomplete::Time
+                });
+                break 'walk;
+            }
+            remaining -= 1;
+            pending += 1;
+            if pending == 128 {
+                visited(pending);
+                pending = 0;
+            }
+            // Windows obtains metadata during enumeration. Do not open file
+            // contents or use a path-based metadata lookup that can follow a link.
+            let Ok((entry, meta)) = next.and_then(|e| e.metadata().map(|m| (e, m))) else {
+                partial.get_or_insert(Skipped("部分文件信息无法读取。"));
+                continue;
+            };
+            if meta.file_attributes() & SKIP != 0
+                || entry.file_name().to_str().is_some_and(is_isolated)
+            {
+                partial.get_or_insert(Skipped("已跳过链接、系统项、离线文件或隔离项。"));
+            } else if meta.is_dir() {
+                if depth >= MAX_DEPTH {
+                    partial.get_or_insert(Skipped("达到 64 层目录上限。"));
+                    continue;
+                }
+                children.push(entry.path());
+                if children.len() == SIBLINGS {
+                    break;
+                }
+            } else if let Some(total) = bytes.checked_add(meta.len()) {
+                bytes = total;
+            } else {
+                partial = Some(Skipped("文件大小合计超出可表示范围。"));
+                break 'walk;
+            }
+        }
         if cancelled() {
             return None;
         }
-        if start.elapsed() >= MAX_TIME {
-            size.complete = false;
+        if start.elapsed() >= limits.time {
+            partial = Some(Incomplete::Time);
             break;
         }
-        let Some(next) = dir.next() else {
-            stack.pop();
-            continue;
-        };
-        if remaining == 0 {
-            size.complete = false;
-            break;
+        if children.len() == SIBLINGS {
+            stack.push((dir, depth));
         }
-        remaining -= 1;
-        // On Windows DirEntry metadata comes from directory enumeration. Do not
-        // open file contents or use path-based metadata that can follow links.
-        let Ok((entry, meta)) = next.and_then(|e| e.metadata().map(|m| (e, m))) else {
-            size.complete = false;
-            continue;
-        };
-        if meta.file_attributes() & SKIP != 0 || entry.file_name().to_str().is_some_and(is_isolated)
-        {
-            size.complete = false;
-        } else if meta.is_dir() {
-            let depth = stack.len();
-            if depth <= MAX_DEPTH
-                && let Some(child) = open(&entry.path(), depth, expected)
-            {
-                stack.push(child);
-            } else {
-                size.complete = false;
-            }
-        } else if let Some(total) = size.bytes.checked_add(meta.len()) {
-            size.bytes = total;
-        } else {
-            size.complete = false;
-            break;
+        if !children.is_empty() && !open_siblings(&children, depth, expected, &mut stack) {
+            partial.get_or_insert(Skipped("部分子目录无法核实或读取。"));
         }
+    }
+    if pending > 0 {
+        visited(pending);
     }
     if cancelled() || files::inspect(path).ok()? != *expected {
         return None;
     }
-    Some(size)
+    Some((
+        Estimate {
+            bytes,
+            complete: partial.is_none(),
+        },
+        partial,
+    ))
 }
 
 #[cfg(test)]
@@ -187,6 +298,84 @@ mod tests {
         );
         expected.identity.clear();
         assert!(measure(path, &expected, &|| false).is_none());
+    }
+
+    #[test]
+    fn limits_report_partial_progress_and_a_single_app_can_finish() {
+        let fixture = Fixture::new();
+        for i in 0..131 {
+            fs::write(fixture.0.join(i.to_string()), b"abc").unwrap();
+        }
+        let stamp = files::inspect(&fixture.0).unwrap();
+        let run = |limits| {
+            let mut visited = Vec::new();
+            let (size, reason) = detailed(&fixture.0, &stamp, limits, &|| false, &mut |n| {
+                visited.push(n)
+            })
+            .unwrap();
+            (size, reason, visited)
+        };
+        let (size, reason, batches) = run(Limits {
+            entries: 130,
+            ..QUICK
+        });
+        assert_eq!(
+            size,
+            Estimate {
+                bytes: 390,
+                complete: false
+            }
+        );
+        assert_eq!(reason, Some(Incomplete::Entries));
+        assert_eq!(batches, [128, 2]);
+        let (size, reason, batches) = run(Limits {
+            time: Duration::ZERO,
+            ..QUICK
+        });
+        assert!(!size.complete && batches.is_empty());
+        assert_eq!(reason, Some(Incomplete::Time));
+        let (size, reason, batches) = run(SINGLE_APP);
+        assert_eq!(
+            size,
+            Estimate {
+                bytes: 393,
+                complete: true
+            }
+        );
+        assert_eq!(reason, None);
+        assert_eq!(batches, [128, 3]);
+        let stop = Cell::new(false);
+        assert!(
+            detailed(&fixture.0, &stamp, SINGLE_APP, &|| stop.get(), &mut |_| {
+                stop.set(true)
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn counts_every_sibling_batch_and_its_nested_children_once() {
+        let fixture = Fixture::new();
+        let mut total = 0;
+        for i in 0..(SIBLINGS * 2 + 3) {
+            let child = fixture.0.join(format!("folder {i}"));
+            fs::create_dir(&child).unwrap();
+            let n = if i == 0 { SIBLINGS * 2 } else { i % 3 };
+            for j in 0..n {
+                let nested = child.join(j.to_string());
+                fs::create_dir(&nested).unwrap();
+                fs::write(nested.join("data.txt"), vec![1; i + j + 1]).unwrap();
+                total += (i + j + 1) as u64;
+            }
+        }
+        let stamp = files::inspect(&fixture.0).unwrap();
+        assert_eq!(
+            measure(&fixture.0, &stamp, &|| false),
+            Some(Estimate {
+                bytes: total,
+                complete: true
+            })
+        );
     }
 
     #[test]

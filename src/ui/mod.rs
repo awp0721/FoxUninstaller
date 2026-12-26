@@ -5,6 +5,8 @@ mod activity;
 mod comparison;
 mod folders;
 mod keep;
+mod ledger;
+mod modal;
 mod motion;
 mod paint;
 mod preview;
@@ -92,10 +94,11 @@ const PROMPT_ADMIN: u32 = 144;
 const MOTION_SYSTEM: u32 = 145;
 const MOTION_ON: u32 = 146;
 const MOTION_OFF: u32 = 147;
+const LEDGER: u32 = 148;
 const FIRST_COL: u32 = 120;
 const LAST_COL: u32 = 124;
 const DATA_READY: u32 = WM_APP + 1;
-const BUTTONS: [u32; 26] = [
+const BUTTONS: [u32; 27] = [
     REFRESH,
     MENU,
     CLEAR,
@@ -122,6 +125,7 @@ const BUTTONS: [u32; 26] = [
     RECEIPTS,
     LOOKUP,
     LOOKUP_PATH,
+    LEDGER,
 ];
 const CLASS: *const u16 = w!("FoxUninstaller.Window.1");
 
@@ -136,6 +140,7 @@ fn button_label(id: u32) -> &'static str {
     match id {
         REFRESH => "刷新",
         COMPARE => "安装对比",
+        LEDGER => "空间账本",
         RECEIPTS => "卸载回执",
         LOOKUP => "路径反查",
         LOOKUP_PATH => "反查此项",
@@ -192,6 +197,7 @@ struct Ui {
     motion_preference: Cell<Option<bool>>,
     model: RefCell<Catalog>,
     sidebar: preview::Sidebar,
+    ledger: RefCell<Option<Box<ledger::Cache>>>,
     keep: RefCell<cleanup::KeepList>,
     updates: updates::State,
     compare_next: Cell<bool>,
@@ -382,6 +388,7 @@ impl Ui {
             motion_preference: Cell::default(),
             model: RefCell::default(),
             sidebar: preview::Sidebar::default(),
+            ledger: RefCell::default(),
             keep: RefCell::default(),
             updates: updates::State::default(),
             compare_next: Cell::default(),
@@ -496,7 +503,7 @@ impl Ui {
             place(hwnd, l.buttons[i]);
             if matches!(
                 BUTTONS[i],
-                DETAILS | FOLDER | RECOVER | COMPARE | HIDE_PATHS | FIRST_COL..=LAST_COL
+                DETAILS | FOLDER | RECOVER | COMPARE | LEDGER | HIDE_PATHS | FIRST_COL..=LAST_COL
             ) {
                 let visible = l.buttons[i].right > l.buttons[i].left;
                 if !visible && unsafe { GetFocus() } == hwnd {
@@ -613,7 +620,7 @@ impl Ui {
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         if msg.lParam & (1 << 30) != 0
             && (matches!(vk, VK_RETURN | VK_ESCAPE | VK_F5)
-                || ctrl && matches!(vk, VK_I | VK_D | VK_H | VK_L | VK_A)
+                || ctrl && matches!(vk, VK_I | VK_D | VK_H | VK_L | VK_A | VK_S)
                 || focus == self.list && matches!(vk, VK_SPACE | VK_DELETE))
         {
             return true;
@@ -632,6 +639,7 @@ impl Ui {
                 self.handle_command(PATHS)
             }
             VK_D if ctrl => self.handle_command(COMPARE),
+            VK_S if ctrl => self.handle_command(LEDGER),
             VK_H if ctrl => self.handle_command(RECEIPTS),
             VK_L if ctrl => self.handle_command(LOOKUP),
             VK_A if focus == self.list && ctrl => self.select_all(false),

@@ -68,8 +68,23 @@ fn a_moved_game_needs_a_single_matching_local_manifest_and_real_directory() {
     }
     fs::write(&acf, manifest("Actual")).unwrap();
     assert_eq!(steam_install(&game), Some(actual.clone()));
+    let lookup = || {
+        cleanup::lookup::sample(
+            &actual.to_string_lossy(),
+            std::slice::from_ref(&game),
+            crate::compare::Snapshot {
+                time: "2026-12-25 12:45:00".into(),
+                apps: Vec::new(),
+            },
+        )
+    };
+    let report = lookup();
+    assert_eq!(report.hits.len(), 1);
+    assert_eq!(report.hits[0].current.as_ref(), Some(&game.source));
+    assert!(report.hits[0].evidence[0].reason.contains("Steam"));
     fs::write(&old_acf, manifest("Actual")).unwrap();
     assert_eq!(steam_install(&game), None);
+    assert!(lookup().hits.is_empty());
     for file in [&index, &acf, &old_acf] {
         fs::remove_file(file).unwrap();
     }
@@ -94,7 +109,8 @@ fn verify_local_game_folder_and_preview_without_launching_anything() {
         .into_iter()
         .map(|i| i.data)
         .collect();
-    let app = entries.iter().find(|e| e.source.key == key).unwrap();
+    let index = entries.iter().position(|e| e.source.key == key).unwrap();
+    let app = &entries[index];
     assert!(super::super::has_folder_candidate(app));
     let folder = steam_install(app).expect("verified Steam library");
     assert!(
@@ -114,7 +130,62 @@ fn verify_local_game_folder_and_preview_without_launching_anything() {
     if app.location.as_deref() != Some(&folder) {
         assert!(matches!(selected.policy, cleanup::PathPolicy::ReadOnly));
     }
-    println!("Steam App {id}: manifest, current folder, preview and size source match");
+    let start = std::time::Instant::now();
+    let mut usage = None;
+    let mut previous = 0;
+    assert!(cleanup::space::scan(
+        &entries,
+        &[index],
+        &|| false,
+        |step| {
+            match step {
+                cleanup::space::Progress::Measuring { index: i, visited } => {
+                    assert_eq!(index, i);
+                    assert!(visited >= previous);
+                    previous = visited;
+                }
+                cleanup::space::Progress::Ready(row) => usage = Some(row),
+                cleanup::space::Progress::Discovering(_) => {}
+            }
+        }
+    ));
+    let elapsed = start.elapsed();
+    let usage = usage.expect("expected the selected Steam game");
+    assert_eq!(usage.index, index);
+    assert!(!usage.stale);
+    let program = usage
+        .folders
+        .iter()
+        .find(|f| f.kind == cleanup::space::Kind::Program)
+        .expect("the ledger must follow the current game library");
+    assert!(
+        Path::new(&program.path)
+            .as_os_str()
+            .eq_ignore_ascii_case(folder.as_os_str())
+    );
+    let report = cleanup::lookup::sample(
+        &program.path,
+        &entries,
+        crate::compare::Snapshot {
+            time: crate::local::timestamp(),
+            apps: Vec::new(),
+        },
+    );
+    assert!(report.hits.iter().any(|hit| {
+        hit.current.as_ref() == Some(&app.source)
+            && hit
+                .evidence
+                .iter()
+                .any(|e| e.kind == cleanup::lookup::Kind::Install)
+    }));
+    let status = if program.bytes().is_some() {
+        "complete"
+    } else {
+        program.reason.lines().next().unwrap_or("incomplete")
+    };
+    println!(
+        "Steam App {id}: manifest, preview, ledger and reverse lookup match; size: {status} ({elapsed:.2?}), last progress {previous} entries"
+    );
 }
 
 #[test]

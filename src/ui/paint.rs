@@ -356,6 +356,9 @@ impl Layout {
         let status = rect(0, h - px(37), w, px(37));
         b[23] = rect(w - px(110), status.top + px(4), px(96), px(29));
         b[24] = rect(w - px(214), status.top + px(4), px(96), px(29));
+        if w >= px(650) {
+            b[26] = rect(w - px(318), status.top + px(4), px(96), px(29));
+        }
         let panel_width = if preview {
             (w * 31 / 100).clamp(px(276), px(368))
         } else {
@@ -569,7 +572,7 @@ impl Ui {
             note.as_str()
         };
         let bar = inset(l.status, px(22), 0);
-        let right = w - px(232);
+        let right = w - px(if w >= px(650) { 336 } else { 232 });
         // Keep both the checked count and action feedback ahead of the size summary.
         let mut split = bar.left + c.width(&stats, &f.small) + px(10);
         if stats.len() > count_len && split + px(6) + c.width(message, &f.small) > right {
@@ -630,7 +633,7 @@ impl Ui {
         };
         c.fill(r, WHITE);
         match id {
-            RECEIPTS | LOOKUP => {
+            RECEIPTS | LOOKUP | LEDGER => {
                 c.fill(r, PALE);
                 if heat > 0.0 {
                     let bg = tint(PALE, WARM);
@@ -644,7 +647,11 @@ impl Ui {
                     FAINT
                 };
                 c.text(
-                    if id == LOOKUP { "\u{e721}" } else { "\u{e81c}" },
+                    match id {
+                        LOOKUP => "\u{e721}",
+                        LEDGER => "\u{e9d2}",
+                        _ => "\u{e81c}",
+                    },
                     rect(px(5), 0, px(22), h),
                     &f.mini,
                     ink,

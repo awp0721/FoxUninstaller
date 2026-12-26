@@ -147,73 +147,12 @@ impl Dialog {
         view: View,
     ) -> Result<Box<Self>, String> {
         let s = ui.scale.get();
-        let hwnd = unsafe {
-            let class = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                hInstance: module(),
-                lpszClassName: CLASS_NAME,
-                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                hIcon: LoadIconW(module(), 101usize as _),
-                lpfnWndProc: Some(proc),
-                ..Default::default()
-            };
-            if RegisterClassExW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            let mut r = RECT::default();
-            GetWindowRect(ui.hwnd, &mut r);
-            let mut m = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let work =
-                if GetMonitorInfoW(MonitorFromWindow(ui.hwnd, MONITOR_DEFAULTTONEAREST), &mut m)
-                    != 0
-                {
-                    m.rcWork
-                } else {
-                    r
-                };
-            let (width, height) = if matches!(view, View::Receipts(_) | View::Lookup) {
-                (878, 650)
-            } else {
-                (770, 588)
-            };
-            let w = s
-                .px(width)
-                .min((work.right - work.left - s.px(12)).max(360));
-            let h = s
-                .px(height)
-                .min((work.bottom - work.top - s.px(12)).max(300));
-            let x = ((r.left + r.right - w) / 2)
-                .min(work.right - w)
-                .max(work.left);
-            let y = ((r.top + r.bottom - h) / 2)
-                .min(work.bottom - h)
-                .max(work.top);
-            CreateWindowExW(
-                WS_EX_DLGMODALFRAME,
-                CLASS_NAME,
-                wide(&format!("{title}  ·  Fox Uninstaller")).as_ptr(),
-                WS_POPUP
-                    | WS_CAPTION
-                    | WS_SYSMENU
-                    | WS_THICKFRAME
-                    | WS_MAXIMIZEBOX
-                    | WS_CLIPCHILDREN,
-                x,
-                y,
-                w,
-                h,
-                ui.hwnd,
-                null_mut(),
-                module(),
-                null(),
-            )
+        let size = if matches!(view, View::Receipts(_) | View::Lookup) {
+            (878, 650)
+        } else {
+            (770, 588)
         };
-        if hwnd.is_null() {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        let hwnd = modal::create(ui, title, CLASS_NAME, Some(proc), size)?;
         let lookup = match view {
             View::Lookup => Some(lookup::Panel::new(Some(ui))),
             View::Recovery if rows.iter().any(|r| r.route.is_some()) => {
@@ -898,43 +837,12 @@ impl Dialog {
         true
     }
     fn run(&self, owner: HWND) -> Option<Choice> {
-        unsafe {
-            let previous = GetFocus();
-            EnableWindow(owner, 0);
-            #[cfg(not(test))]
-            {
-                ShowWindow(self.hwnd, SW_SHOWNORMAL);
-                SetFocus(self.get(if self.view == View::Lookup {
-                    INPUT
-                } else {
-                    ROWS
-                }));
-            }
-            #[cfg(test)]
-            {
-                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
-            }
-            let mut m = MSG::default();
-            while self.result.get() == 0 {
-                match GetMessageW(&mut m, null_mut(), 0, 0) {
-                    -1 => break,
-                    0 => {
-                        PostQuitMessage(m.wParam as i32);
-                        break;
-                    }
-                    _ if !self.key(&m) => {
-                        TranslateMessage(&m);
-                        DispatchMessageW(&m);
-                    }
-                    _ => {}
-                }
-            }
-            EnableWindow(owner, 1);
-            SetActiveWindow(owner);
-            if !previous.is_null() && IsWindow(previous) != 0 {
-                SetFocus(previous);
-            }
-        }
+        let initial = self.get(if self.view == View::Lookup {
+            INPUT
+        } else {
+            ROWS
+        });
+        modal::run(owner, self.hwnd, initial, &self.result, |m| self.key(m));
         match self.result.get() {
             LOCATE => self.change_target().map(|i| Choice {
                 indices: Vec::new(),

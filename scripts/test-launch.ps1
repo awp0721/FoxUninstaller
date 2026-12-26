@@ -6,7 +6,8 @@ param(
     [switch]$TestUpdates,
     [switch]$TestComparison,
     [switch]$TestReceipts,
-    [switch]$TestLookup
+    [switch]$TestLookup,
+    [switch]$TestLedger
 )
 $ErrorActionPreference='Stop'
 if (-not ('FoxLaunchCheck' -as [type])) {
@@ -93,6 +94,57 @@ public static class FoxLaunchCheck {
             return;
         }
         throw new Exception("No result for the test path.");
+    }
+    public static void TestLedger(IntPtr main, IntPtr list, uint pid) {
+        uint owner;
+        if (GetWindowThreadProcessId(main, out owner) == 0 || owner != pid ||
+            GetDlgItem(main, 102) != list || Message(list, 0x1032, null) != 0 ||
+            !IsWindowEnabled(GetDlgItem(main, 148))) throw new Exception("Unexpected test list state.");
+        uint dpi = GetDpiForWindow(list);
+        IntPtr point = new IntPtr((int)((18 * dpi / 96) << 16) | (int)(22 * dpi / 96));
+        Action toggle = () => {
+            UIntPtr result;
+            if (Mouse(list, 0x201, new UIntPtr(1u), point, 2, 4000, out result) == IntPtr.Zero ||
+                Mouse(list, 0x202, UIntPtr.Zero, point, 2, 4000, out result) == IntPtr.Zero)
+                throw new Exception("Cannot toggle first row.");
+        };
+        toggle();
+        if (Message(list, 0x1032, null) != 1 ||
+            !PostMessageW(main, 0x111, new UIntPtr(148u), GetDlgItem(main, 148)))
+            throw new Exception("Cannot open the space report.");
+        IntPtr dialog = IntPtr.Zero;
+        bool ready = false;
+        try {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            // A single app can have several large folders. The worker bounds the whole run at two minutes.
+            while (timer.Elapsed.TotalSeconds < 130) {
+                System.Threading.Thread.Sleep(60);
+                var d = GetWindow(main, 6);
+                if (d == main || d == IntPtr.Zero || !IsWindowVisible(d) ||
+                    GetWindowThreadProcessId(d, out owner) == 0 || owner != pid ||
+                    GetDlgItem(d, 406) == IntPtr.Zero) continue;
+                dialog = d;
+                var title = new System.Text.StringBuilder(128);
+                GetWindowTextW(d, title, title.Capacity);
+                if (!title.ToString().StartsWith("\u7a7a\u95f4\u8d26\u672c"))
+                    throw new Exception("Unexpected space report window.");
+                if (Message(GetDlgItem(d, 406), 0x18B, null) == 1 &&
+                    Message(GetDlgItem(d, 408), 0xE, null) > 0 &&
+                    IsWindowVisible(GetDlgItem(d, 401)) && IsWindowVisible(GetDlgItem(d, 414))) {
+                    ready = true;
+                    break;
+                }
+            }
+            if (!ready)
+                throw new Exception("The selected app did not appear in the space report.");
+        } finally {
+            if (dialog != IntPtr.Zero) PostMessageW(dialog, 0x10, UIntPtr.Zero, IntPtr.Zero);
+            for (int i = 0; i < 100 && !IsWindowEnabled(main); i++) System.Threading.Thread.Sleep(25);
+        }
+        if (!IsWindowEnabled(main) || Message(list, 0x1032, null) != 1)
+            throw new Exception("Space report did not preserve selection.");
+        toggle();
+        if (Message(list, 0x1032, null) != 0) throw new Exception("Could not clear selection.");
     }
     public static string ReadReviewDialog(IntPtr main, uint pid, uint command) {
         // CHECK_UPDATE, CHANGELOG, COMPARE, RECEIPTS or LOOKUP. No destructive commands.
@@ -189,6 +241,10 @@ try {
     if ($TestLookup) {
         [FoxLaunchCheck]::ReadReviewDialog($main,$process.Id,141)
         if ([FoxLaunchCheck]::Count($list) -ne $before) {throw 'Lookup changed the visible app list.'}
+    }
+    if ($TestLedger -and $before -gt 0) {
+        [FoxLaunchCheck]::TestLedger($main,$list,$process.Id)
+        Write-Output 'Space report for one selected app, details, close and deselection passed.'
     }
     if ($TestUpdates) {
         [FoxLaunchCheck]::ReadReviewDialog($main,$process.Id,134)
