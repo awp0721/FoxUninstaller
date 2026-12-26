@@ -1,6 +1,7 @@
 //! Owned, resizable review window shared by batch, scan results and the recovery center.
 //! Checking a row is separate from focusing it. Enter on the list never confirms a change.
 use super::*;
+mod changes;
 mod releases;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -8,6 +9,26 @@ enum View {
     Review,
     Recovery,
     Releases,
+    Changes,
+    Receipts(usize),
+}
+impl View {
+    fn split(self) -> bool {
+        matches!(self, Self::Changes | Self::Receipts(_))
+    }
+    fn link_label(self) -> Option<&'static str> {
+        match self {
+            Self::Changes => Some("在列表中定位"),
+            Self::Receipts(_) => Some("打开恢复中心"),
+            Self::Recovery => Some("查看回执"),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ChangeAction {
+    Locate(usize),
+    Record,
 }
 const CLASS_NAME: *const u16 = w!("FoxUninstaller.Review.2");
 const ROWS: u32 = 301;
@@ -16,6 +37,7 @@ const TOGGLE: u32 = 303;
 const ACCEPT: u32 = 304;
 const PURGE: u32 = 305;
 const CANCEL: u32 = 306;
+const LOCATE: u32 = 307;
 const IDS: [u32; 6] = [ROWS, INFO, TOGGLE, ACCEPT, PURGE, CANCEL];
 
 pub struct Row {
@@ -23,6 +45,8 @@ pub struct Row {
     pub detail: String,
     enabled: bool,
     checked: Cell<bool>,
+    locatable: bool,
+    metrics: Vec<(&'static str, usize)>,
 }
 impl Row {
     pub fn choice(title: String, detail: String, selected: bool) -> Self {
@@ -31,6 +55,8 @@ impl Row {
             detail,
             enabled: true,
             checked: Cell::new(selected),
+            locatable: false,
+            metrics: Vec::new(),
         }
     }
     pub fn info(title: String, detail: String) -> Self {
@@ -39,12 +65,38 @@ impl Row {
             detail,
             enabled: false,
             checked: Cell::new(false),
+            locatable: false,
+            metrics: Vec::new(),
+        }
+    }
+    pub fn change(name: String, detail: String, locatable: bool) -> Self {
+        Self {
+            locatable,
+            ..Self::info(name, detail)
+        }
+    }
+    pub fn receipt(
+        title: String,
+        detail: String,
+        locatable: bool,
+        metrics: Vec<(&'static str, usize)>,
+    ) -> Self {
+        Self {
+            metrics,
+            ..Self::change(title, detail, locatable)
+        }
+    }
+    pub fn recovery(title: String, detail: String, locatable: bool) -> Self {
+        Self {
+            locatable,
+            ..Self::choice(title, detail, false)
         }
     }
 }
 pub struct Choice {
     pub indices: Vec<usize>,
     pub purge: bool,
+    pub link: Option<usize>,
 }
 struct Dialog {
     hwnd: HWND,
@@ -104,8 +156,17 @@ impl Dialog {
                 } else {
                     r
                 };
-            let w = s.px(770).min((work.right - work.left - s.px(12)).max(360));
-            let h = s.px(588).min((work.bottom - work.top - s.px(12)).max(300));
+            let (width, height) = if matches!(view, View::Receipts(_)) {
+                (878, 650)
+            } else {
+                (770, 588)
+            };
+            let w = s
+                .px(width)
+                .min((work.right - work.left - s.px(12)).max(360));
+            let h = s
+                .px(height)
+                .min((work.bottom - work.top - s.px(12)).max(300));
             let x = ((r.left + r.right - w) / 2)
                 .min(work.right - w)
                 .max(work.left);
@@ -150,7 +211,7 @@ impl Dialog {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&*dialog as *const Self) as isize);
         }
         theme::title(hwnd);
-        for id in IDS {
+        for id in IDS.into_iter().chain(view.link_label().map(|_| LOCATE)) {
             let (class, flags, label) = match id {
                 ROWS => (
                     WC_LISTBOXW,
@@ -167,6 +228,11 @@ impl Dialog {
                 TOGGLE => (WC_BUTTONW, BS_OWNERDRAW as u32, "全选"),
                 ACCEPT => (WC_BUTTONW, BS_OWNERDRAW as u32, primary.unwrap_or("确定")),
                 PURGE => (WC_BUTTONW, BS_OWNERDRAW as u32, "永久清理"),
+                LOCATE => (
+                    WC_BUTTONW,
+                    BS_OWNERDRAW as u32,
+                    view.link_label().unwrap_or_default(),
+                ),
                 _ => (
                     WC_BUTTONW,
                     BS_OWNERDRAW as u32,
@@ -203,16 +269,19 @@ impl Dialog {
         show(dialog.get(PURGE), view == View::Recovery);
         show(dialog.get(ACCEPT), primary.is_some());
         show(dialog.get(TOGGLE), dialog.has_checks());
+        if view.link_label().is_some() {
+            show(dialog.get(LOCATE), dialog.has_targets());
+        }
         let list = dialog.get(ROWS);
         unsafe {
             SetWindowSubclass(list, Some(list_proc), ROWS as usize, 0);
         }
         dialog.rescale(s);
         for row in &dialog.rows {
-            let detail = if view == View::Releases {
-                row.release_date()
-            } else {
-                &row.detail
+            let detail = match view {
+                View::Releases => row.release_date(),
+                View::Changes | View::Receipts(_) => row.change_lines().0,
+                _ => &row.detail,
             };
             if send(
                 list,
@@ -224,7 +293,11 @@ impl Dialog {
                 return Err("无法显示完整清单，操作已取消。".into());
             }
         }
-        send(list, LB_SETCURSEL, 0, 0);
+        let first = match view {
+            View::Receipts(i) if i < dialog.rows.len() => i,
+            _ => 0,
+        };
+        send(list, LB_SETCURSEL, first, 0);
         dialog.update_detail();
         dialog.update_buttons();
         Ok(dialog)
@@ -233,21 +306,29 @@ impl Dialog {
         unsafe { GetDlgItem(self.hwnd, id as i32) }
     }
     fn has_checks(&self) -> bool {
-        self.view != View::Releases && self.primary.is_some()
+        matches!(self.view, View::Review | View::Recovery) && self.primary.is_some()
     }
     fn rescale(&self, s: Scale) {
         self.scale.set(s);
         let f = Fonts::new(s);
         send(self.get(ROWS), WM_SETFONT, f.body.handle() as usize, 0);
-        let info = if self.view == View::Releases {
+        let info = if self.view == View::Releases || self.view.split() {
             &f.body
         } else {
             &f.regular
         };
         send(self.get(INFO), WM_SETFONT, info.handle() as usize, 0);
-        send(self.get(ROWS), LB_SETITEMHEIGHT, 0, s.px(57) as isize);
+        send(
+            self.get(ROWS),
+            LB_SETITEMHEIGHT,
+            0,
+            self.row_height() as isize,
+        );
         self.fonts.replace(f);
         self.layout();
+    }
+    fn row_height(&self) -> i32 {
+        self.scale.get().px(if self.view.split() { 67 } else { 57 })
     }
     fn layout(&self) {
         let s = self.scale.get();
@@ -257,6 +338,12 @@ impl Dialog {
         let h = r.bottom;
         let x = w - p(22);
         let y = h - p(54);
+        place(self.get(CANCEL), rect(x - p(85), y, p(85), p(35)));
+        if self.view.split() {
+            self.layout_changes(r);
+            invalidate(self.hwnd);
+            return;
+        }
         if self.view == View::Releases {
             self.layout_releases(r);
         } else {
@@ -268,8 +355,13 @@ impl Dialog {
             );
             place(self.get(INFO), rect(p(30), info_y, w - p(60), info_h));
         }
-        place(self.get(TOGGLE), rect(p(17), y, p(181), p(35)));
-        place(self.get(CANCEL), rect(x - p(85), y, p(85), p(35)));
+        let mut toggle_width = p(181);
+        if self.view == View::Recovery && self.has_targets() {
+            let link_x = x - p(435);
+            place(self.get(LOCATE), rect(link_x, y, p(92), p(35)));
+            toggle_width = toggle_width.min(link_x - p(23));
+        }
+        place(self.get(TOGGLE), rect(p(17), y, toggle_width, p(35)));
         place(self.get(ACCEPT), rect(x - p(221), y, p(126), p(35)));
         place(self.get(PURGE), rect(x - p(333), y, p(102), p(35)));
         invalidate(self.hwnd);
@@ -293,17 +385,17 @@ impl Dialog {
     fn update_detail(&self) {
         let i = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
         if let Some(row) = self.rows.get(i) {
-            let detail = if self.view == View::Releases {
-                row.release_notes()
-            } else {
-                &row.detail
+            let detail = match self.view {
+                View::Releases => row.release_notes(),
+                View::Changes | View::Receipts(_) => row.change_lines().2,
+                _ => &row.detail,
             };
             let value = detail.replace("\r\n", "\n").replace('\n', "\r\n");
             unsafe {
                 SetWindowTextW(self.get(INFO), wide(&value).as_ptr());
             }
         }
-        if self.view == View::Releases {
+        if self.view == View::Releases || self.view.link_label().is_some() {
             send(self.get(INFO), EM_SETSEL, 0, 0);
             send(self.get(INFO), EM_SCROLLCARET, 0, 0);
             self.update_buttons();
@@ -311,6 +403,9 @@ impl Dialog {
         }
     }
     fn can_accept(&self) -> bool {
+        if self.view.split() {
+            return self.primary.is_some();
+        }
         self.primary.is_some()
             && if self.view == View::Releases {
                 // Navigation and activation are independent. Only the newest
@@ -322,6 +417,12 @@ impl Dialog {
     }
     fn update_buttons(&self) {
         let enabled = self.can_accept();
+        if self.view.link_label().is_some() {
+            unsafe {
+                EnableWindow(self.get(LOCATE), self.change_target().is_some() as i32);
+            }
+            invalidate(self.get(LOCATE));
+        }
         for id in [ACCEPT, PURGE] {
             unsafe {
                 EnableWindow(
@@ -337,6 +438,16 @@ impl Dialog {
     fn command(&self, id: u32) {
         match id {
             CANCEL => self.result.set(CANCEL),
+            LOCATE if self.change_target().is_some() => self.result.set(LOCATE),
+            ACCEPT if matches!(self.view, View::Receipts(_)) && self.can_accept() => {
+                let edit = self.get(INFO);
+                unsafe {
+                    SetFocus(edit);
+                }
+                send(edit, EM_SETSEL, 0, -1);
+                #[cfg(not(test))]
+                send(edit, WM_COPY, 0, 0);
+            }
             ACCEPT | PURGE if (id != PURGE || self.view == View::Recovery) && self.can_accept() => {
                 self.result.set(id)
             }
@@ -378,6 +489,10 @@ impl Dialog {
                 DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
             );
         }
+        if self.view.split() {
+            self.change_background(&c, &f, r);
+            return;
+        }
         if self.view == View::Releases {
             self.release_background(&c, &f, r);
             return;
@@ -413,6 +528,10 @@ impl Dialog {
             };
             let highlight = d.itemState & ODS_SELECTED != 0;
             c.fill(r, if highlight { WARM } else { WHITE });
+            if self.view.split() {
+                self.draw_change(&c, &f, row, r, d.itemState);
+                return;
+            }
             if self.view == View::Releases {
                 self.draw_release(&c, &f, row, r, d.itemState);
                 return;
@@ -453,8 +572,8 @@ impl Dialog {
         c.fill(r, WHITE);
         let enabled = d.itemState & ODS_DISABLED == 0;
         let down = d.itemState & ODS_SELECTED != 0;
-        let selected = self.selected().len();
         if d.CtlID == TOGGLE {
+            let selected = self.selected().len();
             let total = self.rows.iter().filter(|r| r.enabled).count();
             c.checkbox(
                 rect(0, 0, p(28), r.bottom),
@@ -465,7 +584,11 @@ impl Dialog {
                 total > 0,
             );
             c.text(
-                &format!("全选   ·   已选 {selected} / {total}"),
+                &if r.right < p(150) {
+                    format!("{selected} / {total}")
+                } else {
+                    format!("全选   ·   已选 {selected} / {total}")
+                },
                 rect(p(32), 0, r.right - p(32), r.bottom),
                 &f.regular,
                 SOFT,
@@ -473,7 +596,25 @@ impl Dialog {
             );
         } else {
             let (label, bg, fg, outline) = match d.CtlID {
-                ACCEPT => {
+                LOCATE if !enabled => (
+                    self.view.link_label().unwrap_or_default(),
+                    PALE,
+                    FAINT,
+                    LINE,
+                ),
+                LOCATE if self.view == View::Recovery => (
+                    "查看回执",
+                    if down { PALE } else { WHITE },
+                    if enabled { SOFT } else { FAINT },
+                    LINE,
+                ),
+                ACCEPT if self.view.split() && self.has_targets() => (
+                    self.primary.as_deref().unwrap_or_default(),
+                    if down { PALE } else { WHITE },
+                    TEXT,
+                    rgb(0xd6dae1),
+                ),
+                ACCEPT | LOCATE => {
                     let bg = if !enabled {
                         rgb(0xfcede6)
                     } else if down {
@@ -482,7 +623,11 @@ impl Dialog {
                         ACCENT
                     };
                     (
-                        self.primary.as_deref().unwrap_or_default(),
+                        if d.CtlID == LOCATE {
+                            self.view.link_label().unwrap_or_default()
+                        } else {
+                            self.primary.as_deref().unwrap_or_default()
+                        },
                         bg,
                         if enabled { WHITE } else { rgb(0xaa6448) },
                         bg,
@@ -526,6 +671,9 @@ impl Dialog {
             VK_A if ctrl && focus == self.get(INFO) => {
                 send(focus, EM_SETSEL, 0, -1);
             }
+            VK_C if ctrl && focus == self.get(ROWS) && matches!(self.view, View::Receipts(_)) => {
+                self.command(ACCEPT);
+            }
             VK_TAB => unsafe {
                 let next =
                     GetNextDlgTabItem(self.hwnd, focus, (GetKeyState(VK_SHIFT as i32) < 0) as i32);
@@ -534,9 +682,10 @@ impl Dialog {
                 }
             },
             VK_RETURN
-                if [TOGGLE, ACCEPT, PURGE, CANCEL]
-                    .iter()
-                    .any(|i| focus == self.get(*i)) =>
+                if !focus.is_null()
+                    && [TOGGLE, ACCEPT, PURGE, CANCEL, LOCATE]
+                        .iter()
+                        .any(|i| focus == self.get(*i)) =>
             {
                 send(focus, BM_CLICK, 0, 0);
             }
@@ -579,9 +728,15 @@ impl Dialog {
             }
         }
         match self.result.get() {
+            LOCATE => self.change_target().map(|i| Choice {
+                indices: Vec::new(),
+                purge: false,
+                link: Some(i),
+            }),
             ACCEPT | PURGE => Some(Choice {
                 indices: self.selected(),
                 purge: self.result.get() == PURGE,
+                link: None,
             }),
             _ => None,
         }
@@ -646,7 +801,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 1
             }
             WM_MEASUREITEM if lp != 0 => {
-                (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = d.scale.get().px(57) as u32;
+                (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = d.row_height() as u32;
                 1
             }
             WM_COMMAND => {
@@ -686,6 +841,33 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 }
 
 impl Ui {
+    pub(super) fn change_review(
+        &self,
+        title: &str,
+        hint: &str,
+        rows: Vec<Row>,
+        record_label: Option<&str>,
+    ) -> Option<ChangeAction> {
+        let choice = self.show_review(title, hint, rows, record_label, View::Changes)?;
+        match choice.link {
+            Some(i) => Some(ChangeAction::Locate(i)),
+            None if record_label.is_some() => Some(ChangeAction::Record),
+            _ => None,
+        }
+    }
+
+    pub(super) fn receipt_review(
+        &self,
+        hint: &str,
+        rows: Vec<Row>,
+        first: usize,
+        has_history: bool,
+    ) -> Option<usize> {
+        let copy = has_history.then_some("复制回执");
+        self.show_review("卸载回执", hint, rows, copy, View::Receipts(first))?
+            .link
+    }
+
     pub(super) fn release_history(
         &self,
         title: &str,

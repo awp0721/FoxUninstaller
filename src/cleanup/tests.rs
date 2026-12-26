@@ -39,7 +39,7 @@ pub(crate) fn sample_scan() -> Scan {
                 reason: "「Harbor Calendar」登记在子目录中".into(),
             },
         )],
-        skipped: 0,
+        ..Scan::default()
     }
 }
 
@@ -137,6 +137,60 @@ fn directory_is_reversible_across_reopen_and_never_overwrites() {
     r.finish(&vault, &temp.roots, true).unwrap();
     assert!(!backup.exists());
 }
+#[test]
+fn receipts_follow_verified_records_and_never_adopt_a_reused_path() {
+    use crate::receipts::{self, Kind, Receipt, State};
+    let temp = Temp::new();
+    let vault = temp.vault();
+    let store = receipts::Store::default();
+    let mut c = temp.data();
+    let isolate_one = |candidate: &Candidate| {
+        let r = Record::isolate(candidate, &vault, &temp.roots).unwrap();
+        let mut report = Report::default();
+        report.push(
+            candidate.title(),
+            candidate.detail(),
+            Applied::Done(r.id.clone()),
+        );
+        let mut receipt = Receipt::new(Kind::Force, &temp.name, 1);
+        receipt.isolation(Ok(report));
+        store.append(&receipt).unwrap();
+        r
+    };
+    let first = isolate_one(&c);
+    let active = || temp.vault().list(&temp.roots).unwrap().0;
+    assert_eq!(
+        receipts::links(&store.read().unwrap(), &active()),
+        [Some(0)]
+    );
+    // Force a real collision and confirm a failed recovery remains linked.
+    fs::create_dir(temp.folder()).unwrap();
+    let blocked = finish_in(active(), false, &vault, &temp.roots);
+    assert_eq!(blocked.successes, 0);
+    store.resolve(&blocked, false).unwrap();
+    assert_eq!(store.read().unwrap()[0].count(State::Isolated), 1);
+    fs::remove_dir(temp.folder()).unwrap();
+    let restored = finish_in(active(), false, &vault, &temp.roots);
+    assert_eq!(restored.successes, 1);
+    store.resolve(&restored, false).unwrap();
+    assert_eq!(store.read().unwrap()[0].count(State::Restored), 1);
+    c.stamp = c.target.inspect().unwrap();
+    let second = isolate_one(&c);
+    assert_ne!(first.id(), second.id());
+    let history = store.read().unwrap();
+    assert_eq!(receipts::links(&history, &[first, second]), [None, Some(0)]);
+    let mut wrong = history.clone();
+    wrong[0].lines[0].detail.push_str("-other");
+    assert_eq!(receipts::links(&wrong, &active()), [None]);
+    let purged = finish_in(active(), true, &vault, &temp.roots);
+    assert_eq!(purged.successes, 1);
+    store.resolve(&purged, true).unwrap();
+    let history = store.read().unwrap();
+    assert_eq!(history[0].count(State::Purged), 1);
+    assert_eq!(history[1].count(State::Restored), 1);
+    assert!(active().is_empty());
+}
+
 #[test]
 fn changed_source_foreign_backup_and_damaged_receipt_are_rejected() {
     let temp = Temp::new();
@@ -240,6 +294,15 @@ fn rules_reject_broad_or_shared_targets() {
 }
 
 pub(crate) struct TestKey(String);
+pub(crate) fn test_settings_key() -> (String, TestKey) {
+    let path = format!(
+        r"Software\FoxFixture{}",
+        new_id().unwrap().trim_start_matches(PREFIX)
+    );
+    let guard = TestKey::create(path.clone(), &[]);
+    (path, guard)
+}
+
 pub(crate) fn fake_uninstaller(fail: bool) -> (Entry, TestKey) {
     let name = format!("FoxFixture{}", new_id().unwrap().trim_start_matches(PREFIX));
     let mut e = fixture(&name, "", "", None, true);
@@ -369,10 +432,19 @@ fn force_and_recovery_against_synthetic_uninstall_registration() {
     )
     .unwrap();
     assert_eq!(report.successes, 3, "{:?}", report.rows);
+    let store = crate::receipts::Store::default();
+    let mut receipt =
+        crate::receipts::Receipt::for_scan(Mode::Force, std::slice::from_ref(&app)).unwrap();
+    receipt.isolation(Ok(report));
+    let history = store.append(&receipt).unwrap();
     assert!(registry::absent(&app.source));
     assert!(!temp.folder().exists());
     let (rows, skipped) = v.list(&temp.roots).unwrap();
     assert_eq!((rows.len(), skipped), (3, 0));
+    assert_eq!(crate::receipts::links(&history, &rows), [Some(0); 3]);
+    store.clear().unwrap();
+    assert!(store.read().unwrap().is_empty());
+    assert_eq!(v.list(&temp.roots).unwrap().0.len(), 3);
     for r in rows {
         r.finish(&v, &temp.roots, false).unwrap()
     }

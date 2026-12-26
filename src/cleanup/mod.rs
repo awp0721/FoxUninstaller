@@ -11,7 +11,7 @@ mod shared;
 mod tests;
 mod vault;
 #[cfg(test)]
-pub(crate) use tests::{fake_uninstaller, sample_scan};
+pub(crate) use tests::{TestKey, fake_uninstaller, sample_scan, test_settings_key};
 
 use crate::{catalog::Entry, registry};
 use rules::{Guard, Roots};
@@ -181,6 +181,7 @@ pub struct Scan {
     pub items: Vec<Candidate>,
     // Conflicting paths are informational only, never actions.
     pub shared: Vec<(String, SharedPath)>,
+    pub issues: Vec<(String, String)>,
     pub skipped: usize,
 }
 pub fn overlaps<'a>(
@@ -228,6 +229,14 @@ fn discover(entries: &[Entry], mode: Mode, roots: &Roots, before: &[Entry]) -> S
     for e in entries {
         if !eligible(e, mode) {
             scan.skipped += 1;
+            scan.issues.push((
+                e.name.clone(),
+                if mode == Mode::After {
+                    "卸载登记仍存在或无法确认已移除，未扫描该软件。".into()
+                } else {
+                    "登记已变化或不支持该操作。".into()
+                },
+            ));
             continue;
         }
         scan.shared.extend(
@@ -247,7 +256,13 @@ fn discover(entries: &[Entry], mode: Mode, roots: &Roots, before: &[Entry]) -> S
                     stamp,
                 }),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => scan.skipped += 1,
+                Err(err) => {
+                    scan.skipped += 1;
+                    scan.issues.push((
+                        e.name.clone(),
+                        format!("无法检查 {}。{err}", target.address()),
+                    ));
+                }
             }
         }
     }
@@ -263,6 +278,9 @@ pub struct Record {
     stamp: Stamp,
 }
 impl Record {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     pub fn title(&self) -> String {
         format!(
             "{}   ·   {}   ·   {}",
@@ -277,7 +295,7 @@ impl Record {
     fn isolate(c: &Candidate, vault: &Vault, roots: &Roots) -> io::Result<Self> {
         let record = Self {
             id: new_id()?,
-            date: vault::timestamp(),
+            date: crate::local::timestamp(),
             name: c.entry.name.clone(),
             target: c.target.clone(),
             stamp: c.stamp.clone(),
@@ -335,25 +353,46 @@ pub fn records() -> io::Result<(Vec<Record>, usize)> {
 #[derive(Default)]
 pub struct Report {
     pub successes: usize,
-    pub rows: Vec<(String, String)>,
+    pub rows: Vec<Operation>,
 }
-impl Report {
-    fn push(&mut self, what: String, result: io::Result<()>, verb: &str) {
-        let status = match result {
-            Ok(()) => {
-                self.successes += 1;
-                verb.to_owned()
-            }
-            Err(e) => match e.kind() {
+
+#[derive(Debug)]
+pub struct Operation {
+    pub title: String,
+    pub path: String,
+    pub result: Applied,
+}
+
+#[derive(Debug)]
+pub enum Applied {
+    // The vault's unique ID is only returned after a successful operation.
+    Done(String),
+    Skipped(&'static str),
+    Failed(String),
+}
+impl Applied {
+    fn from_result(result: io::Result<String>) -> Self {
+        match result {
+            Ok(id) => Self::Done(id),
+            Err(e) => Self::Failed(match e.kind() {
                 io::ErrorKind::AlreadyExists => "原位置已被占用，未覆盖现有内容".to_owned(),
                 _ if matches!(e.raw_os_error(), Some(32 | 33)) => {
                     "目录或文件被占用。请退出软件后重试。".to_owned()
                 }
                 io::ErrorKind::PermissionDenied => format!("权限不足或文件被占用，未完成。{e}"),
                 _ => format!("未完成。{e}"),
-            },
-        };
-        self.rows.push((status, what))
+            }),
+        }
+    }
+}
+impl Report {
+    fn push(&mut self, title: String, path: String, result: Applied) {
+        self.successes += usize::from(matches!(result, Applied::Done(_)));
+        self.rows.push(Operation {
+            title,
+            path,
+            result,
+        });
     }
 }
 
@@ -394,33 +433,32 @@ fn isolate_in(
     chosen.sort_by_key(|c| c.target.registration());
     for c in chosen {
         let op = if c.kept(keep) {
-            Err(io::Error::other("与本次保留清单重叠，已跳过隔离。"))
+            Applied::Skipped("与本次保留清单重叠，已跳过隔离。")
         } else if c.target.registration() && report.successes < report.rows.len() {
-            Err(io::Error::other("其他项目未全部隔离，已保留卸载登记。"))
+            Applied::Skipped("其他项目未全部隔离，已保留卸载登记。")
         } else if mode == Mode::Preview || !now.items.contains(&c) || !eligible(&c.entry, mode) {
-            Err(io::Error::other("软件或目标已变化，请重新扫描。"))
+            Applied::Skipped("软件或目标已变化，请重新扫描。")
         } else {
-            Record::isolate(&c, vault, roots).map(|_| ())
+            Applied::from_result(Record::isolate(&c, vault, roots).map(|r| r.id))
         };
-        report.push(c.detail(), op, "已隔离，可在恢复中心撤销");
+        report.push(c.title(), c.detail(), op);
     }
     Ok(report)
 }
-pub fn finish(mut chosen: Vec<Record>, purge: bool) -> io::Result<Report> {
+pub fn finish(chosen: Vec<Record>, purge: bool) -> io::Result<Report> {
     let roots = Roots::system();
     let vault = Vault::system(false)?;
+    Ok(finish_in(chosen, purge, &vault, &roots))
+}
+fn finish_in(mut chosen: Vec<Record>, purge: bool, vault: &Vault, roots: &Roots) -> Report {
     let mut report = Report::default();
     chosen.sort_by_key(|r| r.target.registration());
     for r in chosen {
         report.push(
+            r.title(),
             r.detail(),
-            r.finish(&vault, &roots, purge),
-            if purge {
-                "已永久清理"
-            } else {
-                "已恢复"
-            },
+            Applied::from_result(r.finish(vault, roots, purge).map(|_| r.id)),
         );
     }
-    Ok(report)
+    report
 }

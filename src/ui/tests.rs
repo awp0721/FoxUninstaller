@@ -239,6 +239,88 @@ fn window_filter_sort_selection_and_resize() {
 }
 
 #[test]
+fn scrolling_does_not_paint_phantom_icons_under_the_header() {
+    let ui = Ui::new().unwrap();
+    let items = (0..183)
+        .map(|i| {
+            Item::new(fixture(
+                &format!("App {i:03}"),
+                "Studio",
+                "1.0",
+                None,
+                false,
+            ))
+        })
+        .collect();
+    ui.update_model(|m| m.replace(items), false);
+    let mut icon_entry = fixture("Fox Notes", "Fox", "1", None, false);
+    icon_entry.icon = std::env::current_dir()
+        .unwrap()
+        .join("assets/fox.ico")
+        .display()
+        .to_string();
+    for dpi in [96, 120, 144, 192] {
+        let s = Scale(dpi);
+        let px = |v| s.px(v);
+        ui.choose_theme(Some(dpi >= 144));
+        ui.scale_controls(s);
+        place(ui.hwnd, rect(0, 0, px(1050), px(720)));
+        ui.relayout();
+        send(ui.list, LVM_ENSUREVISIBLE, 0, 0);
+        send(ui.list, LVM_ENSUREVISIBLE, 120, 0);
+        let first = send(ui.list, LVM_GETTOPINDEX, 0, 0) as usize;
+        assert!(first > 0 && first < 120);
+        let mut icons: Vec<_> = (0..183).map(|_| None).collect();
+        icons[first + 1] = native::Icon::load(&icon_entry, px(24));
+        assert!(icons[first + 1].is_some());
+        ui.icons.replace(icons);
+        if dpi == 96 {
+            capture(&ui, "scrolled");
+        }
+
+        // Neither a zero-sized paint nor a narrow update for the next row
+        // can center its fixed-size icon or checkbox at the top of the list.
+        let (painted, clean) = unsafe {
+            let screen = GetDC(ui.list);
+            let dc = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, px(120), px(90));
+            ReleaseDC(ui.list, screen);
+            let old = SelectObject(dc, bmp);
+            send(ui.list, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
+            let bg = theme::tone(WHITE);
+            let clean_margin =
+                || (0..px(6)).all(|y| (px(8)..px(80)).all(|x| GetPixel(dc, x, y) == bg));
+            let painted = GetPixel(dc, px(53), px(19)) != bg;
+            let mut clean = clean_margin();
+            let mut draw = NMLVCUSTOMDRAW::default();
+            draw.nmcd.hdr.hwndFrom = ui.list;
+            draw.nmcd.hdr.code = NM_CUSTOMDRAW;
+            draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+            draw.nmcd.hdc = dc;
+            for (idx, bounds) in [
+                (first + 1, RECT::default()),
+                (first, rect(0, 0, px(80), 1)),
+                (first + 1, rect(0, 0, px(80), px(2))),
+            ] {
+                draw.nmcd.dwItemSpec = idx;
+                draw.nmcd.rc = bounds;
+                notification(&ui, &mut draw as *mut _ as isize);
+                clean &= clean_margin();
+            }
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            (painted, clean)
+        };
+        assert!(painted, "first row did not render at {dpi} DPI");
+        assert!(clean, "phantom checkbox or icon at {dpi} DPI");
+    }
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}
+
+#[test]
 fn asynchronous_live_read_only_scan() {
     let ui = Ui::new().unwrap();
     ui.refresh();
@@ -311,6 +393,16 @@ fn batch_round_trip_only_with_our_test_binary() {
     assert_eq!(*ui.last_removed.borrow(), selected);
     assert_eq!(ui.last_catalog.borrow().as_slice(), selected);
     assert!(ui.catalog_snapshot().iter().all(|e| !selected.contains(e)));
+    let history = ui.history.read().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].kind, receipts::Kind::Batch);
+    assert_eq!(history[0].count(receipts::State::Removed), 2);
+    assert!(
+        !history[0]
+            .lines
+            .iter()
+            .any(|l| l.detail.contains("child_probe"))
+    );
     unsafe {
         DestroyWindow(ui.hwnd);
     }
@@ -326,6 +418,12 @@ fn batch_stops_on_a_real_nonzero_child_exit() {
     until(&ui, || !ui.running.get() && !ui.scanning.get());
     assert!(ui.last_removed.borrow().is_empty());
     assert!(registry::unchanged(&two));
+    let history = ui.history.read().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].count(receipts::State::Removed), 0);
+    assert_eq!(history[0].count(receipts::State::Failed), 1);
+    assert_eq!(history[0].count(receipts::State::Skipped), 1);
+    assert!(history[0].lines[1].detail.contains("未执行"));
     unsafe {
         DestroyWindow(ui.hwnd);
     }

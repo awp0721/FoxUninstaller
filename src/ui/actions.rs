@@ -56,6 +56,10 @@ impl Ui {
     }
 
     pub(super) fn refresh(&self) {
+        self.refresh_list(false);
+    }
+
+    fn refresh_list(&self, compare_installations: bool) {
         if self.running.get() || self.confirming.get() || self.scanning.replace(true) {
             return;
         }
@@ -70,6 +74,8 @@ impl Ui {
             .name("app-list".into())
             .spawn(move || {
                 let snapshot = registry::enumerate();
+                let report =
+                    compare_installations.then(|| compare::Report::read(&snapshot).map(Box::new));
                 let mut order: Vec<_> = snapshot
                     .items
                     .iter()
@@ -77,7 +83,7 @@ impl Ui {
                     .map(|(i, a)| (i, a.data.clone()))
                     .collect();
                 order.sort_by_key(|(_, d)| d.component);
-                if !notify(&tx, hwnd, Event::Entries(seq, snapshot)) {
+                if !notify(&tx, hwnd, Event::Entries(seq, snapshot, report)) {
                     return;
                 }
                 // Scanning and icon extraction must never stall the interactive list.
@@ -109,7 +115,9 @@ impl Ui {
     pub(super) fn dispatch(&self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Entries(seq, scan) if self.generation.load(Ordering::Relaxed) == seq => {
+                Event::Entries(seq, scan, report)
+                    if self.generation.load(Ordering::Relaxed) == seq =>
+                {
                     let n = scan.items.len();
                     self.sidebar.clear_cache();
                     self.sidebar.awaiting_refresh.set(false);
@@ -123,6 +131,13 @@ impl Ui {
                     self.note(format!("{prefix}{}", self.clock()));
                     self.update_model(|m| m.replace(scan.items), true);
                     self.schedule_updates();
+                    if let Some(result) = report {
+                        self.show_comparison(result);
+                    }
+                }
+                Event::Baseline(result) => {
+                    self.worker_done();
+                    self.baseline_finished(result);
                 }
                 Event::Images(seq, pairs) if self.generation.load(Ordering::Relaxed) == seq => {
                     let mut icons = self.icons.borrow_mut();
@@ -144,35 +159,13 @@ impl Ui {
                     self.queue.borrow_mut().complete(outcome);
                     self.next_uninstall();
                 }
-                Event::Matches(mode, result) => {
+                Event::Matches(mode, result, receipt) => {
                     self.worker_done();
-                    self.review_scan(mode, result);
+                    self.review_scan(mode, result, receipt);
                 }
-                Event::History(result) => {
+                Event::Activity(message) => {
                     self.worker_done();
-                    match result {
-                        Ok((items, skipped)) => self.review_history(items, skipped),
-                        Err(e) => {
-                            native::notice(self.hwnd, "无法打开恢复中心", &e.to_string(), true)
-                        }
-                    }
-                }
-                Event::Applied(result) => {
-                    self.sidebar.awaiting_refresh.set(true);
-                    self.worker_done();
-                    match result {
-                        Ok(report) => {
-                            let title =
-                                format!("已完成 {} / {} 项", report.successes, report.rows.len());
-                            self.results(
-                                &title,
-                                "选择一行查看完整路径。未完成的项目请检查权限和文件占用情况。",
-                                report.rows,
-                            );
-                        }
-                        Err(e) => native::notice(self.hwnd, "操作未完成", &e.to_string(), true),
-                    }
-                    self.refresh();
+                    self.activity_event(*message);
                 }
                 _ => {}
             }
@@ -213,7 +206,9 @@ impl Ui {
                 idle && entry.as_ref().is_some_and(|e| e.location.is_some()),
             ),
             (REFRESH, idle),
+            (COMPARE, idle),
             (RECOVER, idle),
+            (RECEIPTS, idle),
             (SELECT_ALL, !self.model.borrow().visible.is_empty()),
         ] {
             unsafe {
@@ -233,7 +228,7 @@ impl Ui {
         invalidate(self.button(UNINSTALL));
         invalidate(self.button(SELECT_ALL));
     }
-    fn results(&self, title: &str, hint: &str, rows: Vec<(String, String)>) {
+    pub(super) fn results(&self, title: &str, hint: &str, rows: Vec<(String, String)>) {
         self.review(
             title,
             hint,
@@ -283,6 +278,15 @@ impl Ui {
         }
     }
     fn scan(&self, entries: Vec<Entry>, mode: cleanup::Mode) {
+        let receipt = receipts::Receipt::for_scan(mode, &entries);
+        self.scan_with_receipt(entries, mode, receipt);
+    }
+    fn scan_with_receipt(
+        &self,
+        entries: Vec<Entry>,
+        mode: cleanup::Mode,
+        receipt: Option<receipts::Receipt>,
+    ) {
         if entries.is_empty() {
             return;
         }
@@ -290,10 +294,15 @@ impl Ui {
         self.work(
             "正在检查软件目录和注册表…",
             false,
-            move || Event::Matches(mode, cleanup::scan(&entries, mode, &before)),
+            move || Event::Matches(mode, cleanup::scan(&entries, mode, &before), receipt),
         );
     }
-    fn review_scan(&self, mode: cleanup::Mode, result: cleanup::Scan) {
+    fn review_scan(
+        &self,
+        mode: cleanup::Mode,
+        result: cleanup::Scan,
+        receipt: Option<receipts::Receipt>,
+    ) {
         use cleanup::Mode::*;
         let count = result.items.len() + result.shared.len();
         let skipped = if result.skipped > 0 {
@@ -301,14 +310,20 @@ impl Ui {
         } else {
             String::new()
         };
+        let (rows, selectable) = self.scan_rows(&result, mode);
+        if mode == After
+            && selectable == 0
+            && let Some(mut receipt) = receipt
+        {
+            receipt.scan(&result, &self.keep.borrow(), &[], false);
+            self.save_receipt(receipt);
+            return;
+        }
         if count == 0 {
             let text = format!(
                 "已检查可访问的专属目录和软件注册表项。共享目录、系统路径和不确定的匹配会被跳过。{skipped}"
             );
             native::notice(self.hwnd, "未找到可处理的匹配项", &text, false);
-            if mode == After {
-                self.refresh()
-            }
             return;
         }
         let (title, hint, primary) = match mode {
@@ -328,7 +343,6 @@ impl Ui {
                 "继续强制卸载",
             ),
         };
-        let (rows, selectable) = self.scan_rows(&result, mode);
         let primary = (selectable > 0).then_some(primary);
         let hint = if selectable == 0 {
             "没有可选项。选择一行查看原因，已保留的路径可在菜单的「本次保留清单」中管理。"
@@ -342,19 +356,21 @@ impl Ui {
             primary,
             false,
         );
-        if let Some(choice) = pick {
-            let chosen: Vec<_> = choice
-                .indices
-                .iter()
-                .filter_map(|&idx| result.items.get(idx).cloned())
-                .collect();
-            if mode == Preview {
+        let selected = pick.map_or_else(Vec::new, |choice| choice.indices);
+        let chosen: Vec<_> = selected
+            .iter()
+            .filter_map(|&idx| result.items.get(idx).cloned())
+            .collect();
+        if mode == Preview {
+            if !chosen.is_empty() {
                 self.add_kept(chosen.iter().filter_map(cleanup::Candidate::keep_path));
-                return;
             }
-            if chosen.is_empty() {
-                return;
-            }
+            return;
+        }
+        let Some(mut receipt) = receipt else { return };
+        let confirmed = if chosen.is_empty() {
+            false
+        } else {
             let n = chosen.len();
             let only_registration = chosen.iter().all(cleanup::Candidate::registration);
             let retains_registration =
@@ -382,66 +398,23 @@ impl Ui {
                     "确认隔离",
                 )
             };
-            if native::approve(self.hwnd, &title, message, action) {
-                let keep = self.keep.borrow().clone();
-                let before = self.scan_catalog(mode);
-                self.work("正在隔离所选项目…", true, move || {
-                    Event::Applied(cleanup::isolate(chosen, mode, &keep, &before))
-                });
-                return;
-            }
-        }
-        if mode == After {
-            self.refresh()
-        }
-    }
-    fn review_history(&self, items: Vec<cleanup::Record>, skipped: usize) {
-        let skipped = if skipped > 0 {
-            format!(" 有 {skipped} 份清单无法验证，已跳过。")
-        } else {
-            String::new()
+            native::approve(self.hwnd, &title, message, action)
         };
-        if items.is_empty() {
-            native::notice(
-                self.hwnd,
-                "恢复中心为空",
-                &format!("隔离过的目录和注册表项会显示在这里。{skipped}"),
-                false,
-            );
-            return;
+        if !confirmed && mode == Force {
+            return; // No vendor uninstall and no confirmed isolation.
         }
-        let rows = items
-            .iter()
-            .map(|r| review::Row::choice(r.title(), r.detail(), false))
-            .collect();
-        let hint =
-            format!("隔离项仍占用原磁盘空间。恢复不会覆盖同名文件。永久清理后无法撤销。{skipped}");
-        let Some(choice) = self.review("恢复中心", &hint, rows, Some("恢复所选"), true)
-        else {
-            return;
-        };
-        let chosen: Vec<_> = choice.indices.iter().map(|&i| items[i].clone()).collect();
-        let purge = choice.purge;
-        let (verb, desc) = if purge {
-            (
-                "永久清理",
-                "所选隔离项及其所有内容将永久删除，不进入回收站，无法撤销。若过程中有文件被占用，部分内容可能已被清理。",
-            )
-        } else {
-            (
-                "恢复",
-                "将所选项目移回原位置。如果目标已存在，将保留隔离项并报告冲突。",
-            )
-        };
-        if native::approve(
-            self.hwnd,
-            &format!("{verb}所选的 {} 项？", chosen.len()),
-            desc,
-            verb,
-        ) {
-            self.work("正在处理隔离项…", true, move || {
-                Event::Applied(cleanup::finish(chosen, purge))
+        let keep = self.keep.borrow().clone();
+        receipt.scan(&result, &keep, &selected, !confirmed);
+        if confirmed {
+            let before = self.scan_catalog(mode);
+            let store = self.history.clone();
+            self.sidebar.awaiting_refresh.set(true);
+            self.work("正在隔离所选项目…", true, move || {
+                receipt.isolation(cleanup::isolate(chosen, mode, &keep, &before));
+                activity::record(&store, receipt)
             });
+        } else {
+            self.save_receipt(receipt);
         }
     }
 
@@ -530,7 +503,17 @@ impl Ui {
         if chosen.is_empty() || self.entries() != entries {
             return;
         }
-        self.queue.replace(batch::Queue::new(chosen));
+        let mut queue = batch::Queue::new(chosen.clone());
+        if chosen.len() != entries.len() {
+            let included: HashSet<_> = chosen.iter().map(|e| &e.source).collect();
+            for entry in entries.iter().filter(|e| !included.contains(&e.source)) {
+                queue.exclude(
+                    entry,
+                    command::unavailable(entry).unwrap_or("确认时未勾选，未执行。"),
+                );
+            }
+        }
+        self.queue.replace(queue);
         self.running.set(true);
         self.next_uninstall();
     }
@@ -588,17 +571,7 @@ impl Ui {
         self.sidebar.awaiting_refresh.set(true);
         self.worker_done();
         let n = queue.removed.len();
-        if queue.multiple() || n == 0 {
-            let title = format!(
-                "卸载结果   ·   已确认移除 {n} / {} 个应用",
-                queue.reports.len()
-            );
-            self.results(
-                &title,
-                "仅统计卸载器正常退出、受跟踪的子进程已结束且登记已移除的应用。其余项目请查看下方说明。",
-                queue.reports,
-            );
-        }
+        let receipt = receipts::Receipt::from_queue(&queue);
         if n > 0 || !queue.deferred.is_empty() {
             // Refresh is disabled throughout the queue. Retain the original
             // catalog even when F5 replaces the live list before a rescan.
@@ -615,14 +588,16 @@ impl Ui {
             );
         }
         if n > 0 {
-            self.scan(queue.removed, cleanup::Mode::After);
+            self.scan_with_receipt(queue.removed, cleanup::Mode::After, Some(receipt));
         } else {
-            self.refresh()
+            self.save_receipt(receipt)
         }
     }
 
     fn options(&self) {
         let menu = Menu::new();
+        let idle = if self.idle() { 0 } else { MF_GRAYED };
+        menu.add(RECEIPTS, "卸载回执…\tCtrl+H", idle);
         let flags = if self.model.borrow().show_components {
             MF_CHECKED
         } else {
@@ -642,6 +617,10 @@ impl Ui {
                 MF_GRAYED
             },
         );
+        menu.line();
+        menu.add(COMPARE, "安装对比…\tCtrl+D", idle);
+        menu.add(CLEAR_COMPARISON, "清除安装对比记录…", idle);
+        menu.add(CLEAR_RECEIPTS, "清除卸载回执…", idle);
         menu.line();
         menu.add(
             KEEP_LIST,
@@ -816,13 +795,14 @@ impl Ui {
                     .set(id == HIDE_PATHS || !self.sidebar.collapsed.get());
                 self.actions();
             }
-            REFRESH => self.refresh(),
+            COMPARE if self.idle() => self.refresh_list(true),
+            CLEAR_COMPARISON if self.idle() => self.clear_comparison(),
+            REFRESH => self.refresh_list(self.compare_next.get()),
             SELECT_ALL => self.select_all(true),
             THEME => self.choose_theme(Some(!theme::dark())),
             FOLLOW => self.choose_theme(None),
-            RECOVER => self.work("正在读取恢复清单…", false, || {
-                Event::History(cleanup::records())
-            }),
+            RECOVER | RECEIPTS if self.idle() => self.open_activity(id == RECOVER),
+            CLEAR_RECEIPTS if self.idle() => self.clear_receipts(),
             RESCAN => {
                 let entries = self.last_removed.borrow().clone();
                 self.scan(entries, cleanup::Mode::After);
@@ -908,7 +888,7 @@ impl Ui {
             ABOUT => native::notice(
                 self.hwnd,
                 &format!("Fox Uninstaller  {}", env!("CARGO_PKG_VERSION")),
-                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + I　关联路径预览\nEsc　　　清空搜索\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 确认卸载\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n可勾选多项或使用 Ctrl、Shift 批量卸载。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
+                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + I　关联路径预览\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 确认卸载\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n可勾选多项或使用 Ctrl、Shift 批量卸载。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
                 false,
             ),
             _ => {}

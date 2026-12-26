@@ -245,20 +245,19 @@ impl Layout {
         let px = |n| s.px(n);
         let mut b = [RECT::default(); BUTTONS.len()];
         let x = w - px(20);
-        let compact = w < px(880);
-        let search_right = x - px(if compact { 172 } else { 284 });
-        let search_width = (w * 37 / 100)
+        let compare = w >= px(816);
+        let recover = w >= px(962);
+        let search_right = x - px(172 + 112 * (compare as i32 + recover as i32));
+        let search_width = (w * 37 / 100 - if recover { px(86) } else { 0 })
             .clamp(px(242), px(400))
             .min(search_right - px(242));
         let search = rect(search_right - search_width, px(17), search_width, px(38));
-        b[0] = rect(
-            x - px(if compact { 160 } else { 272 }),
-            px(17),
-            px(76),
-            px(38),
-        );
+        b[0] = rect(search_right + px(12), px(17), px(76), px(38));
         b[17] = rect(x - px(79), px(17), px(36), px(38));
-        if !compact {
+        if compare {
+            b[22] = rect(search_right + px(93), px(17), px(106), px(38));
+        }
+        if recover {
             b[16] = rect(x - px(191), px(17), px(106), px(38));
         }
         b[1] = rect(x - px(36), px(17), px(36), px(38)); // Menu
@@ -290,6 +289,7 @@ impl Layout {
         };
         b[19] = rect(left - px(8) - toggle, px(83), toggle, px(34));
         let status = rect(0, h - px(37), w, px(37));
+        b[23] = rect(w - px(110), status.top + px(4), px(96), px(29));
         let panel_width = if preview {
             (w * 31 / 100).clamp(px(276), px(368))
         } else {
@@ -464,7 +464,7 @@ impl Ui {
             )
         } else if model.known_sizes > 0 {
             format!(
-                "{} 个应用     ·     已知大小 {}  ({} 项)",
+                "{} 个应用   ·   已知大小 {}（{} 项）",
                 model.visible.len(),
                 catalog::size(Some(model.total_kib)),
                 model.known_sizes
@@ -473,9 +473,15 @@ impl Ui {
             format!("{} 个应用", model.visible.len())
         };
         let bar = inset(l.status, px(22), 0);
+        let right = w - px(128);
+        let split = (right / 2).max(px(290));
+        c.fill(rect(right + px(8), bar.top + px(11), 1, px(15)), LINE);
         c.text(
             &stats,
-            rect(bar.left, bar.top, w / 2 - px(18), bar.bottom - bar.top),
+            RECT {
+                right: split - px(6),
+                ..bar
+            },
             &f.small,
             SOFT,
             DT_LEFT,
@@ -483,7 +489,7 @@ impl Ui {
         let note = self.status.borrow();
         let message = if self.scanning.get() {
             "正在刷新…"
-        } else if self.running.get() {
+        } else if self.running.get() || self.compare_next.get() {
             note.as_str()
         } else if self.issue().is_some() {
             "无法常规卸载，查看详情了解原因"
@@ -492,7 +498,11 @@ impl Ui {
         };
         c.text(
             message,
-            RECT { left: w / 2, ..bar },
+            RECT {
+                left: split + px(6),
+                right,
+                ..bar
+            },
             &f.small,
             MUTED,
             DT_RIGHT,
@@ -521,6 +531,33 @@ impl Ui {
         };
         c.fill(r, WHITE);
         match id {
+            RECEIPTS => {
+                c.fill(r, PALE);
+                if hover {
+                    c.round(r, px(9), WARM, WARM);
+                }
+                let ink = if hover {
+                    ACCENT
+                } else if active {
+                    SOFT
+                } else {
+                    FAINT
+                };
+                c.text(
+                    "\u{e81c}",
+                    rect(px(5), 0, px(22), h),
+                    &f.mini,
+                    ink,
+                    DT_CENTER,
+                );
+                c.text(
+                    "卸载回执",
+                    rect(px(31), 0, w - px(31), h),
+                    &f.regular,
+                    ink,
+                    DT_LEFT,
+                );
+            }
             KEEP_PATH => {
                 let (label, kept, _) = self.keep_button_state();
                 let (bg, ink) = if !active {
@@ -585,10 +622,11 @@ impl Ui {
                     DT_CENTER,
                 );
             }
-            REFRESH | DETAILS | FOLDER | UNINSTALL | SCAN | FORCE | RECOVER => {
+            REFRESH | DETAILS | FOLDER | UNINSTALL | SCAN | FORCE | RECOVER | COMPARE => {
                 let (icon, title) = match id {
                     DETAILS => ("\u{e946}", "详情"),
                     REFRESH => ("\u{e72c}", "刷新"),
+                    COMPARE => ("\u{e8ab}", "安装对比"),
                     FOLDER => ("", "打开目录"),
                     SCAN => ("\u{e721}", "卸载预检"),
                     FORCE => ("\u{e7ba}", "强制卸载"),
@@ -601,7 +639,7 @@ impl Ui {
                 };
                 let (bg, stroke, ink) = if id == UNINSTALL {
                     let color = if !active {
-                        rgb(0xfcede6)
+                        PALE
                     } else if down {
                         rgb(0xae3204)
                     } else if hover {
@@ -609,8 +647,14 @@ impl Ui {
                     } else {
                         ACCENT
                     };
-                    (color, color, if active { WHITE } else { rgb(0xaa6448) })
-                } else if matches!(id, REFRESH | RECOVER) {
+                    (
+                        color,
+                        if active { color } else { LINE },
+                        if active { WHITE } else { FAINT },
+                    )
+                } else if id == COMPARE && active && self.compare_next.get() {
+                    (WARM, WARM, ACCENT)
+                } else if matches!(id, REFRESH | RECOVER | COMPARE) {
                     let color = if hover { rgb(0xf0f2f5) } else { WHITE };
                     (color, color, fg)
                 } else {
@@ -717,7 +761,7 @@ impl Ui {
                 let x = if right {
                     w - px(21) - tw
                 } else if i == 0 {
-                    px(3)
+                    px(38)
                 } else {
                     px(12)
                 };
@@ -752,6 +796,29 @@ impl Ui {
 
     pub fn draw_row(&self, draw: &NMCUSTOMDRAW) {
         let idx = draw.dwItemSpec;
+        // The virtual list can request an item paint with empty bounds while
+        // scrolling. Centering a fixed-size icon in that rect draws half of
+        // it at y=0, over the first row. Ignore non-paints and use the list's
+        // full row for centering even when only a strip needs repainting.
+        if draw.rc.bottom <= draw.rc.top || draw.rc.right <= draw.rc.left {
+            return;
+        }
+        let mut r = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..Default::default()
+        };
+        let viewport = client(self.list);
+        if send(self.list, LVM_GETITEMRECT, idx, &mut r as *mut _ as isize) == 0
+            || r.bottom <= r.top
+            || r.top >= viewport.bottom
+            || r.bottom <= 0
+            || r.bottom <= draw.rc.top
+            || r.top >= draw.rc.bottom
+        {
+            return;
+        }
+        r.left = 0;
+        r.right = viewport.right;
         let m = self.model.borrow();
         let Some(&item_id) = m.visible.get(idx) else {
             return;
@@ -763,9 +830,15 @@ impl Ui {
         let fonts = self.fonts.borrow();
         let f = &*fonts;
         let c = Canvas::new(draw.hdc);
-        let mut r = draw.rc;
-        r.left = 0;
-        r.right = client(self.list).right;
+        unsafe {
+            IntersectClipRect(
+                c.dc,
+                r.left,
+                r.top.max(0),
+                r.right,
+                r.bottom.min(viewport.bottom),
+            );
+        }
         let h = r.bottom - r.top;
         let state = unsafe {
             SendMessageW(

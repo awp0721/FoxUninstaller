@@ -10,75 +10,16 @@ use std::{
     io::{self, Read, Write},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
 };
-use windows_sys::Win32::{
-    Foundation::{LocalFree, SYSTEMTIME},
-    Security::Cryptography::*,
-    Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
-    System::SystemInformation::GetLocalTime,
-};
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 const MAX: u64 = 131072;
 fn invalid() -> io::Error {
     io::Error::other("恢复清单无效、已变更或不属于当前用户。")
 }
 
-fn protect(mut bytes: Vec<u8>, seal: bool) -> io::Result<Vec<u8>> {
-    if bytes.is_empty() || bytes.len() as u64 > MAX {
-        return Err(invalid());
-    }
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
-        pbData: bytes.as_mut_ptr(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    let ok = unsafe {
-        if seal {
-            CryptProtectData(
-                &input,
-                null(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut output,
-            )
-        }
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if output.pbData.is_null() {
-        return Err(invalid());
-    }
-    let result =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe {
-        LocalFree(output.pbData.cast());
-    }
-    if result.is_empty() || result.len() as u64 > MAX {
-        return Err(invalid());
-    }
-    Ok(result)
-}
-pub fn timestamp() -> String {
-    let mut t = SYSTEMTIME::default();
-    unsafe { GetLocalTime(&mut t) }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-    )
+fn protect(bytes: Vec<u8>, seal: bool) -> io::Result<Vec<u8>> {
+    crate::local::protect(bytes, seal, MAX)
 }
 fn encode(r: &Record) -> io::Result<Vec<u8>> {
     let (kind, user, view, path) = match &r.target {

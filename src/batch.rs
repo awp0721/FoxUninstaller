@@ -11,7 +11,8 @@ pub struct Queue {
     current: Option<Entry>,
     pub removed: Vec<Entry>,
     pub deferred: Vec<Entry>,
-    pub reports: Vec<(String, String)>,
+    pub reports: Vec<AppResult>,
+    excluded: Vec<AppResult>,
     total: usize,
     stopped: bool,
     waiting_for_children: bool,
@@ -21,6 +22,24 @@ pub enum Outcome {
     Removed,
     Unverified(&'static str),
     Failed(String),
+    Skipped(&'static str),
+}
+
+pub struct AppResult {
+    pub name: String,
+    pub version: String,
+    pub scope: &'static str,
+    pub outcome: Outcome,
+}
+impl AppResult {
+    fn new(entry: &Entry, outcome: Outcome) -> Self {
+        Self {
+            name: entry.name.clone(),
+            version: entry.version.clone(),
+            scope: entry.scope(),
+            outcome,
+        }
+    }
 }
 
 pub fn check_exit(entry: &Entry, result: Result<u32, &'static str>, msi: bool) -> Outcome {
@@ -61,7 +80,11 @@ impl Queue {
         }
     }
     pub fn multiple(&self) -> bool {
-        self.total > 1
+        self.total > 1 || self.reports.len() > 1
+    }
+    pub fn exclude(&mut self, entry: &Entry, why: &'static str) {
+        self.excluded
+            .push(AppResult::new(entry, Outcome::Skipped(why)));
     }
     pub fn wait_for_children(&mut self) {
         self.waiting_for_children = true;
@@ -101,29 +124,26 @@ impl Queue {
     }
     pub fn complete(&mut self, result: Outcome) {
         if let Some(entry) = self.current.take() {
-            let name = entry.name.clone();
-            let reason = match result {
-                Outcome::Removed => {
-                    self.removed.push(entry);
-                    "卸载登记已移除。".into()
-                }
-                Outcome::Unverified(reason) => {
+            let report = AppResult::new(&entry, result);
+            match report.outcome {
+                Outcome::Removed => self.removed.push(entry),
+                Outcome::Unverified(_) => {
                     self.stop();
                     self.deferred.push(entry);
-                    format!("{reason}已停止队列。请等卸载器结束，按 F5 刷新后从菜单重新扫描。")
                 }
-                Outcome::Failed(reason) => {
-                    self.stop();
-                    reason
-                }
-            };
-            self.reports.push((name, reason));
+                _ => self.stop(),
+            }
+            self.reports.push(report);
         }
     }
     pub fn finalize(&mut self) {
         for entry in self.waiting.drain(..) {
-            self.reports.push((entry.name, "未执行。".to_owned()));
+            self.reports.push(AppResult::new(
+                &entry,
+                Outcome::Skipped("队列已停止，未执行。"),
+            ));
         }
+        self.reports.append(&mut self.excluded);
     }
 }
 #[cfg(test)]
@@ -155,7 +175,7 @@ mod tests {
         assert!(q.begin_next().is_none());
         q.finalize();
         assert_eq!((q.removed.len(), q.reports.len()), (2, 3));
-        assert_eq!(q.reports[2].1, "未执行。");
+        assert!(matches!(q.reports[2].outcome, Outcome::Skipped(_)));
     }
     #[test]
     fn unverified_and_failed_exits_stop_the_queue() {
@@ -180,6 +200,6 @@ mod tests {
         q.complete(check_exit(&first, Err("无法确认卸载进程组的状态。"), false));
         assert!(q.begin_next().is_none() && q.removed.is_empty());
         assert_eq!(q.deferred, [first]);
-        assert!(q.reports[0].1.contains("重新扫描"));
+        assert!(matches!(q.reports[0].outcome, Outcome::Unverified(_)));
     }
 }

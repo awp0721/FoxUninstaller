@@ -1,5 +1,7 @@
 //! All window and list state belongs to the UI thread. Workers only post data to a channel.
 mod actions;
+mod activity;
+mod comparison;
 mod keep;
 mod paint;
 mod preview;
@@ -12,7 +14,7 @@ mod updates;
 use crate::{
     batch,
     catalog::{self, COLUMNS, Catalog, Entry, LABELS, Scope, Source},
-    cleanup, command, native, registry, wide,
+    cleanup, command, compare, native, receipts, registry, wide,
 };
 use paint::*;
 use std::{
@@ -74,12 +76,16 @@ const KEEP_LIST: u32 = 133;
 const CHECK_UPDATE: u32 = 134;
 const CHANGELOG: u32 = 135;
 const AUTO_UPDATE: u32 = 136;
+const COMPARE: u32 = 137;
+const CLEAR_COMPARISON: u32 = 138;
+const RECEIPTS: u32 = 139;
+const CLEAR_RECEIPTS: u32 = 140;
 const FIRST_COL: u32 = 120;
 const LAST_COL: u32 = 124;
 const DATA_READY: u32 = WM_APP + 1;
-const BUTTONS: [u32; 22] = [
+const BUTTONS: [u32; 24] = [
     REFRESH, MENU, CLEAR, ALL, USER, MACHINE, FOLDER, UNINSTALL, 120, 121, 122, 123, 124, DETAILS,
-    SCAN, FORCE, RECOVER, THEME, SELECT_ALL, PATHS, HIDE_PATHS, KEEP_PATH,
+    SCAN, FORCE, RECOVER, THEME, SELECT_ALL, PATHS, HIDE_PATHS, KEEP_PATH, COMPARE, RECEIPTS,
 ];
 const CLASS: *const u16 = w!("FoxUninstaller.Window.1");
 
@@ -93,6 +99,8 @@ fn scope_label(id: u32) -> (Scope, &'static str) {
 fn button_label(id: u32) -> &'static str {
     match id {
         REFRESH => "刷新",
+        COMPARE => "安装对比",
+        RECEIPTS => "卸载回执",
         MENU => "更多选项",
         CLEAR => "清空搜索",
         ALL | USER | MACHINE => scope_label(id).1,
@@ -113,15 +121,19 @@ fn button_label(id: u32) -> &'static str {
 }
 
 enum Event {
-    Entries(u64, registry::Snapshot),
+    Entries(
+        u64,
+        registry::Snapshot,
+        Option<Result<Box<compare::Report>, String>>,
+    ),
+    Baseline(Result<Option<usize>, String>),
     Images(u64, Vec<(usize, native::Icon)>),
     Paths(u64, Arc<cleanup::Preview>),
     Estimate(u64, Option<cleanup::Estimate>),
     WaitingForChildren,
     Finished(batch::Outcome),
-    Matches(cleanup::Mode, cleanup::Scan),
-    History(std::io::Result<(Vec<cleanup::Record>, usize)>),
-    Applied(std::io::Result<cleanup::Report>),
+    Matches(cleanup::Mode, cleanup::Scan, Option<receipts::Receipt>),
+    Activity(Box<activity::Message>),
     Update(updates::Message),
 }
 
@@ -140,6 +152,8 @@ struct Ui {
     sidebar: preview::Sidebar,
     keep: RefCell<cleanup::KeepList>,
     updates: updates::State,
+    compare_next: Cell<bool>,
+    history: receipts::Store,
     icons: RefCell<Vec<Option<native::Icon>>>,
     scanning: Cell<bool>,
     running: Cell<bool>,
@@ -312,6 +326,8 @@ impl Ui {
             sidebar: preview::Sidebar::default(),
             keep: RefCell::default(),
             updates: updates::State::default(),
+            compare_next: Cell::default(),
+            history: receipts::Store::default(),
             icons: RefCell::default(),
             scanning: Cell::default(),
             running: Cell::default(),
@@ -406,7 +422,7 @@ impl Ui {
             place(hwnd, l.buttons[i]);
             if matches!(
                 BUTTONS[i],
-                DETAILS | FOLDER | RECOVER | HIDE_PATHS | FIRST_COL..=LAST_COL
+                DETAILS | FOLDER | RECOVER | COMPARE | HIDE_PATHS | FIRST_COL..=LAST_COL
             ) {
                 show(hwnd, l.buttons[i].right > l.buttons[i].left);
             }
@@ -605,6 +621,8 @@ impl Ui {
                 send(focus, EM_SETSEL, 0, -1);
             }
             VK_I if ctrl => self.handle_command(PATHS),
+            VK_D if ctrl => self.handle_command(COMPARE),
+            VK_H if ctrl => self.handle_command(RECEIPTS),
             VK_A if focus == self.list && ctrl => self.select_all(false),
             VK_SPACE if focus == self.list => {
                 let row = send(
