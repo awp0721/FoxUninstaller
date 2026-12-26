@@ -7,6 +7,7 @@ thread_local! {
 }
 pub(super) const APP: *const u16 = w!("Software\\FoxUninstaller");
 const VALUE: *const u16 = w!("DarkMode");
+const MOTION: *const u16 = w!("Animations");
 
 pub(super) fn number(key: *const u16, value: *const u16) -> Option<u32> {
     let mut n = 0u32;
@@ -24,8 +25,32 @@ pub(super) fn number(key: *const u16, value: *const u16) -> Option<u32> {
     };
     (status == ERROR_SUCCESS && bytes == 4).then_some(n)
 }
-fn preference() -> Option<bool> {
-    number(APP, VALUE).filter(|&n| n <= 1).map(|n| n == 1)
+pub(super) fn flag(name: *const u16) -> Option<bool> {
+    number(APP, name).filter(|&n| n <= 1).map(|n| n == 1)
+}
+
+// None removes the override, so future changes to system defaults are honored.
+pub(super) fn save_flag(name: *const u16, value: Option<bool>) -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    let rc = unsafe {
+        match value {
+            Some(enabled) => {
+                let n = enabled as u32;
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    APP,
+                    name,
+                    REG_DWORD,
+                    std::ptr::from_ref(&n).cast(),
+                    4,
+                )
+            }
+            None => RegDeleteKeyValueW(HKEY_CURRENT_USER, APP, name),
+        }
+    };
+    rc == ERROR_SUCCESS || value.is_none() && rc == ERROR_FILE_NOT_FOUND
 }
 fn system_dark() -> bool {
     number(
@@ -110,8 +135,20 @@ pub fn field(dc: HDC, bg: u32) -> isize {
 
 impl Ui {
     pub(super) fn initial_theme(&self) {
-        self.preference.set(preference());
+        self.preference.set(flag(VALUE));
         self.apply_theme();
+    }
+    pub(super) fn initial_motion(&self) {
+        let preference = if cfg!(test) { None } else { flag(MOTION) };
+        self.motion_preference.set(preference);
+        self.configure_motion(preference);
+    }
+    pub(super) fn choose_motion(&self, value: Option<bool>) {
+        self.motion_preference.set(value);
+        self.configure_motion(value);
+        if !save_flag(MOTION, value) {
+            self.note("未能保存动画设置，本次运行仍会生效".into());
+        }
     }
     pub(super) fn apply_theme(&self) {
         DARK.with(|v| v.set(self.preference.get().unwrap_or_else(system_dark)));
@@ -146,28 +183,23 @@ impl Ui {
     pub(super) fn choose_theme(&self, value: Option<bool>) {
         self.preference.set(value);
         self.apply_theme();
-        #[cfg(not(test))]
-        {
-            // The portable build never creates a sidecar file. Only an explicit choice is saved.
-            let rc = unsafe {
-                match value {
-                    Some(dark) => {
-                        let n = dark as u32;
-                        RegSetKeyValueW(
-                            HKEY_CURRENT_USER,
-                            APP,
-                            VALUE,
-                            REG_DWORD,
-                            (&n as *const u32).cast(),
-                            4,
-                        )
-                    }
-                    None => RegDeleteKeyValueW(HKEY_CURRENT_USER, APP, VALUE),
-                }
-            };
-            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-                self.note("未能保存外观设置，本次运行仍会生效".into());
-            }
+        if !save_flag(VALUE, value) {
+            self.note("未能保存外观设置，本次运行仍会生效".into());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn animation_override_survives_a_windows_settings_notification() {
+    let ui = Ui::new().unwrap();
+    ui.handle_command(MOTION_ON);
+    send(ui.hwnd, WM_SETTINGCHANGE, 0, 0);
+    assert!(ui.motion.enabled());
+    ui.handle_command(MOTION_OFF);
+    send(ui.hwnd, WM_SETTINGCHANGE, 0, 0);
+    assert!(!ui.motion.enabled());
+    ui.handle_command(MOTION_SYSTEM);
+    assert_eq!(ui.motion_preference.get(), None);
+    unsafe { DestroyWindow(ui.hwnd) };
 }

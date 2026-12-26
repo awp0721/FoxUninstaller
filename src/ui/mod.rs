@@ -1,8 +1,11 @@
 //! All window and list state belongs to the UI thread. Workers only post data to a channel.
+mod access;
 mod actions;
 mod activity;
 mod comparison;
+mod folders;
 mod keep;
+mod motion;
 mod paint;
 mod preview;
 mod review;
@@ -84,6 +87,11 @@ const RECEIPTS: u32 = 139;
 const CLEAR_RECEIPTS: u32 = 140;
 const LOOKUP: u32 = 141;
 const LOOKUP_PATH: u32 = 142;
+const ELEVATE: u32 = 143;
+const PROMPT_ADMIN: u32 = 144;
+const MOTION_SYSTEM: u32 = 145;
+const MOTION_ON: u32 = 146;
+const MOTION_OFF: u32 = 147;
 const FIRST_COL: u32 = 120;
 const LAST_COL: u32 = 124;
 const DATA_READY: u32 = WM_APP + 1;
@@ -160,6 +168,7 @@ enum Event {
     Images(u64, Vec<(usize, native::Icon)>),
     Paths(u64, Arc<cleanup::Preview>),
     Estimate(u64, Option<cleanup::Estimate>),
+    GameFolder(u32, Box<Entry>, Option<std::path::PathBuf>),
     WaitingForChildren,
     Finished(batch::Outcome),
     Matches(cleanup::Mode, cleanup::Scan, Option<receipts::Receipt>),
@@ -168,6 +177,7 @@ enum Event {
 }
 
 struct Ui {
+    access: access::Access,
     hwnd: HWND,
     list: HWND,
     edit: HWND,
@@ -178,6 +188,8 @@ struct Ui {
     rows: Cell<HIMAGELIST>,
     layout: Cell<Layout>,
     hot: Cell<u32>,
+    motion: motion::Motion,
+    motion_preference: Cell<Option<bool>>,
     model: RefCell<Catalog>,
     sidebar: preview::Sidebar,
     keep: RefCell<cleanup::KeepList>,
@@ -192,6 +204,7 @@ struct Ui {
     applying: Cell<bool>,
     syncing: Cell<bool>,
     preview_deferred: Cell<bool>,
+    resolving_game: Cell<bool>,
     preference: Cell<Option<bool>>,
     queue: RefCell<batch::Queue>,
     last_removed: RefCell<Vec<Entry>>,
@@ -304,7 +317,17 @@ fn create_frame() -> Result<HWND, String> {
 
 impl Ui {
     fn new() -> Result<Rc<Self>, String> {
+        Self::with_access(access::Access::normal())
+    }
+
+    fn with_access(access: access::Access) -> Result<Rc<Self>, String> {
         let hwnd = create_frame()?;
+        let title = if access.elevated {
+            w!("Fox Uninstaller · 卸载狐（管理员）")
+        } else {
+            w!("Fox Uninstaller · 卸载狐（普通权限）")
+        };
+        unsafe { SetWindowTextW(hwnd, title) };
         let child = |class: *const u16, label: &str, flags: u32, id: u32| unsafe {
             CreateWindowExW(
                 0,
@@ -344,6 +367,7 @@ impl Ui {
         let (tx, rx) = mpsc::channel();
         let scale = Scale(unsafe { GetDpiForWindow(hwnd) }.max(96));
         let ui = Rc::new(Self {
+            access,
             hwnd,
             list,
             edit,
@@ -354,6 +378,8 @@ impl Ui {
             rows: Cell::new(0),
             layout: Cell::default(),
             hot: Cell::default(),
+            motion: motion::Motion::default(),
+            motion_preference: Cell::default(),
             model: RefCell::default(),
             sidebar: preview::Sidebar::default(),
             keep: RefCell::default(),
@@ -368,6 +394,7 @@ impl Ui {
             applying: Cell::default(),
             syncing: Cell::default(),
             preview_deferred: Cell::default(),
+            resolving_game: Cell::default(),
             preference: Cell::default(),
             queue: RefCell::default(),
             last_removed: RefCell::default(),
@@ -414,6 +441,7 @@ impl Ui {
             send(list, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
         }
         ui.initial_theme();
+        ui.initial_motion();
         ui.scale_controls(scale);
         ui.relayout();
         ui.actions();
@@ -765,7 +793,7 @@ unsafe extern "system" fn button_proc(
         if let Some(ui) = current() {
             match msg {
                 WM_MOUSEMOVE if ui.hot.get() != id as u32 => {
-                    ui.hot.set(id as u32);
+                    ui.set_hot(id as u32);
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -777,7 +805,7 @@ unsafe extern "system" fn button_proc(
                 }
                 WM_MOUSELEAVE | WM_ENABLE | WM_SHOWWINDOW if msg == WM_MOUSELEAVE || wp == 0 => {
                     if ui.hot.get() == id as u32 {
-                        ui.hot.set(0);
+                        ui.set_hot(0);
                     }
                     invalidate(h);
                 }
@@ -890,8 +918,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_CTLCOLORLISTBOX if lp as HWND == ui.sidebar.list.get() => {
                 theme::field(wp as HDC, WHITE)
             }
-            WM_SETTINGCHANGE if ui.preference.get().is_none() => {
-                ui.apply_theme();
+            WM_SETTINGCHANGE => {
+                if ui.preference.get().is_none() {
+                    ui.apply_theme();
+                }
+                ui.configure_motion(ui.motion_preference.get());
                 0
             }
             WM_SIZE => {
@@ -975,6 +1006,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_TIMER if wp == 7 => {
                 KillTimer(hwnd, 7);
                 ui.refresh();
+                0
+            }
+            WM_TIMER if wp == motion::TIMER => {
+                ui.advance_motion();
                 0
             }
             WM_TIMER if wp == selection::CLICK_TIMER => {
@@ -1088,7 +1123,10 @@ pub fn check() -> Result<(), String> {
 }
 
 pub fn run() -> Result<(), String> {
-    let ui = Ui::new()?;
+    let Some(access) = access::Access::startup() else {
+        return Ok(());
+    };
+    let ui = Ui::with_access(access)?;
     ui.refresh();
     unsafe {
         ShowWindow(ui.hwnd, SW_SHOWNORMAL);

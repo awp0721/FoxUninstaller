@@ -1,21 +1,22 @@
 //! Native ownership and action boundaries.
+mod folder;
 mod process;
+#[cfg(test)]
+pub(crate) use folder::OPENED_FOLDER;
 
 use crate::{
     catalog::Entry,
     command::{self, Plan, local_drive},
     wide,
 };
-pub use process::start;
-use std::{
-    mem::size_of,
-    os::windows::ffi::OsStrExt,
-    path::Path,
-    ptr::{null, null_mut},
+pub use folder::{
+    FolderError, folder_fallback, has_folder_candidate, is_steam_game, open_dir, steam_install,
 };
+pub use process::start;
+use std::{mem::size_of, os::windows::ffi::OsStrExt, path::Path, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::HWND,
-    UI::{Controls::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::*, WindowsAndMessaging::*},
 };
 
 fn wide_path(path: &Path) -> Vec<u16> {
@@ -191,27 +192,6 @@ pub fn approve(parent: HWND, title: &str, description: &str, action: &str) -> bo
     let mut clicked = IDCANCEL;
     let status = unsafe { TaskDialogIndirect(&cfg, &mut clicked, null_mut(), null_mut()) };
     status >= 0 && clicked == ACCEPT
-}
-
-pub fn open_dir(parent: HWND, dir: &Path) -> Result<(), String> {
-    if !local_drive(dir) || !dir.is_dir() {
-        return Err("安装目录不存在或不在本地磁盘中。".into());
-    }
-    let result = unsafe {
-        ShellExecuteW(
-            parent,
-            windows_sys::core::w!("open"),
-            wide_path(dir).as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if result as isize <= 32 {
-        Err(format!("系统未能打开目录（错误码 {}）。", result as isize))
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

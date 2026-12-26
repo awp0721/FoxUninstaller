@@ -13,7 +13,7 @@ pub(super) struct State {
     pub(super) automatic: Cell<bool>,
     silent: Cell<bool>,
     available: RefCell<Option<String>>,
-    installed: Cell<bool>,
+    pub(super) installed: Cell<bool>,
 }
 
 impl State {

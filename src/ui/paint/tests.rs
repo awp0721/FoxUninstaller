@@ -135,3 +135,42 @@ fn hovering_an_unkept_path_does_not_show_the_kept_background() {
         DestroyWindow(ui.hwnd);
     }
 }
+
+#[test]
+fn animated_selection_paints_the_check_immediately_and_finishes_in_theme() {
+    let ui = Ui::new().unwrap();
+    ui.sidebar.collapsed.set(true);
+    ui.update_model(|m| m.replace(examples()), false);
+    for (s, dark) in [(Scale(96), false), (Scale(144), true)] {
+        ui.scale_controls(s);
+        ui.relayout();
+        ui.choose_theme(Some(dark));
+        let r = rect(0, 0, s.px(48), s.px(40));
+        with_bitmap(ui.list, r, |dc| {
+            let pixels = || unsafe {
+                ui.draw_row(&NMCUSTOMDRAW {
+                    hdc: dc,
+                    rc: r,
+                    ..Default::default()
+                });
+                let sample = |x, y| GetPixel(dc, s.px(x), s.px(y));
+                // Background, leading accent and checkbox interior.
+                (sample(40, 9), sample(6, 11), sample(21, 14))
+            };
+            ui.configure_motion(Some(true));
+            ui.toggle(0);
+            let (bg, edge, check) = pixels();
+            assert_ne!(bg, theme::tone(WHITE));
+            assert_ne!(bg, theme::tone(WARM));
+            assert_eq!(edge, bg);
+            assert_eq!(check, theme::tone(ACCENT));
+            ui.configure_motion(Some(false));
+            assert_eq!(pixels(), (theme::tone(WARM), theme::tone(ACCENT), check));
+            ui.configure_motion(Some(true));
+            ui.toggle(0);
+            let white = theme::tone(WHITE);
+            assert_eq!(pixels(), (white, white, white));
+        });
+    }
+    unsafe { DestroyWindow(ui.hwnd) };
+}

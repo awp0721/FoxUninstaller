@@ -18,6 +18,35 @@ pub const PALE: u32 = rgb(0xf7f8fa);
 pub const ACCENT: u32 = rgb(0xd84911);
 pub const WARM: u32 = rgb(0xfff2e9);
 
+// Resolve the two theme colors before interpolating. A mixed COLORREF must
+// never be looked up in the theme palette a second time.
+#[derive(Clone, Copy)]
+pub struct Ink(u32);
+
+impl From<u32> for Ink {
+    fn from(value: u32) -> Self {
+        Self(theme::tone(value))
+    }
+}
+
+impl Ink {
+    fn blend(from: u32, to: u32, t: f32) -> Self {
+        if t <= 0.0 {
+            return from.into();
+        }
+        if t >= 1.0 {
+            return to.into();
+        }
+        let (from, to) = (theme::tone(from), theme::tone(to));
+        let channel = |shift: u32| {
+            let a = ((from >> shift) & 255) as f32;
+            let b = ((to >> shift) & 255) as f32;
+            ((a + (b - a) * t).round() as u32) << shift
+        };
+        Self(channel(0) | channel(8) | channel(16))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Scale(pub u32);
 impl Scale {
@@ -132,16 +161,16 @@ impl Canvas {
             Self { dc, save }
         }
     }
-    pub fn fill(&self, r: RECT, color: u32) {
+    pub fn fill(&self, r: RECT, color: impl Into<Ink>) {
         unsafe {
-            SetDCBrushColor(self.dc, theme::tone(color));
+            SetDCBrushColor(self.dc, color.into().0);
             FillRect(self.dc, &r, GetStockObject(DC_BRUSH));
         }
     }
-    pub fn round(&self, r: RECT, diam: i32, bg: u32, border: u32) {
+    pub fn round(&self, r: RECT, diam: i32, bg: impl Into<Ink>, border: impl Into<Ink>) {
         unsafe {
-            SetDCBrushColor(self.dc, theme::tone(bg));
-            SetDCPenColor(self.dc, theme::tone(border));
+            SetDCBrushColor(self.dc, bg.into().0);
+            SetDCPenColor(self.dc, border.into().0);
             RoundRect(self.dc, r.left, r.top, r.right, r.bottom, diam, diam);
         }
     }
@@ -224,7 +253,8 @@ impl Canvas {
             }
         }
     }
-    pub fn folder(&self, x: i32, y: i32, s: Scale, ink: u32, bg: u32) {
+    pub fn folder(&self, x: i32, y: i32, s: Scale, ink: u32, bg: impl Into<Ink>) {
+        let bg = bg.into();
         let p = |n| s.px(n);
         self.round(rect(x, y, p(7), p(6)), p(2), bg, ink);
         self.round(rect(x, y + p(2), p(15), p(11)), p(3), bg, ink);
@@ -398,6 +428,10 @@ impl Ui {
         let w = r.right;
         let l = self.layout.get();
         c.fill(r, WHITE);
+        // The frame owns the gaps between the three native tab buttons.
+        if let Some(bar) = self.motion.underline(l, s) {
+            c.round(bar, px(3), ACCENT, ACCENT);
+        }
         c.fill(rect(0, px(72), w, 1), LINE);
         c.icon(self.logo.get(), px(20), px(15), px(42));
         let brand = px(71) + c.width("Fox Uninstaller", &f.title);
@@ -578,7 +612,15 @@ impl Ui {
         let h = r.bottom;
         let down = di.itemState & ODS_SELECTED != 0;
         let active = di.itemState & ODS_DISABLED == 0;
-        let hover = (self.hot.get() == id || down) && active;
+        let heat = if !active {
+            0.0
+        } else if down {
+            1.0
+        } else {
+            self.hover_amount(id)
+        };
+        let tint = |a, b| Ink::blend(a, b, heat);
+        let hover = heat >= 0.5;
         let fg = if !active {
             FAINT
         } else if down {
@@ -590,8 +632,9 @@ impl Ui {
         match id {
             RECEIPTS | LOOKUP => {
                 c.fill(r, PALE);
-                if hover {
-                    c.round(r, px(9), WARM, WARM);
+                if heat > 0.0 {
+                    let bg = tint(PALE, WARM);
+                    c.round(r, px(9), bg, bg);
                 }
                 let ink = if hover {
                     ACCENT
@@ -622,13 +665,15 @@ impl Ui {
                     self.keep_button_state()
                 };
                 let (bg, stroke, ink) = if !active {
-                    (PALE, PALE, MUTED)
+                    (Ink::from(PALE), PALE, MUTED)
                 } else if kept {
-                    (WARM, ACCENT, ACCENT)
-                } else if hover {
-                    (rgb(0xeef0f4), rgb(0xd6dae1), TEXT)
+                    (WARM.into(), ACCENT, ACCENT)
                 } else {
-                    (WHITE, rgb(0xd6dae1), SOFT)
+                    (
+                        tint(WHITE, rgb(0xeef0f4)),
+                        rgb(0xd6dae1),
+                        if hover { TEXT } else { SOFT },
+                    )
                 };
                 c.fill(r, PALE);
                 c.round(r, px(9), bg, stroke);
@@ -637,11 +682,11 @@ impl Ui {
             PATHS => {
                 let open = self.sidebar.visible();
                 let (bg, stroke, ink) = if open {
-                    (WARM, if hover { ACCENT } else { WARM }, ACCENT)
+                    (WARM.into(), tint(WARM, ACCENT), ACCENT)
                 } else {
                     (
-                        if hover { PALE } else { WHITE },
-                        if active { rgb(0xd6dae1) } else { LINE },
+                        tint(WHITE, PALE),
+                        Ink::from(if active { rgb(0xd6dae1) } else { LINE }),
                         fg,
                     )
                 };
@@ -665,8 +710,9 @@ impl Ui {
             }
             HIDE_PATHS => {
                 c.fill(r, PALE);
-                if hover {
-                    c.round(inset(r, px(2), px(2)), px(8), LINE, LINE);
+                if heat > 0.0 {
+                    let bg = tint(PALE, LINE);
+                    c.round(inset(r, px(2), px(2)), px(8), bg, bg);
                 }
                 c.text(
                     "\u{e711}",
@@ -693,28 +739,26 @@ impl Ui {
                 };
                 let (bg, stroke, ink) = if id == UNINSTALL {
                     let color = if !active {
-                        PALE
+                        PALE.into()
                     } else if down {
-                        rgb(0xae3204)
-                    } else if hover {
-                        rgb(0xc83d0b)
+                        rgb(0xae3204).into()
                     } else {
-                        ACCENT
+                        tint(ACCENT, rgb(0xc83d0b))
                     };
                     (
                         color,
-                        if active { color } else { LINE },
+                        if active { color } else { LINE.into() },
                         if active { WHITE } else { FAINT },
                     )
                 } else if id == COMPARE && active && self.compare_next.get() {
-                    (WARM, WARM, ACCENT)
+                    (WARM.into(), WARM.into(), ACCENT)
                 } else if matches!(id, REFRESH | RECOVER | COMPARE) {
-                    let color = if hover { rgb(0xf0f2f5) } else { WHITE };
+                    let color = tint(WHITE, rgb(0xf0f2f5));
                     (color, color, fg)
                 } else {
                     (
-                        if hover { PALE } else { WHITE },
-                        if active { rgb(0xd6dae1) } else { LINE },
+                        tint(WHITE, PALE),
+                        Ink::from(if active { rgb(0xd6dae1) } else { LINE }),
                         if id == FORCE && active {
                             rgb(0xb33b2c)
                         } else {
@@ -745,8 +789,9 @@ impl Ui {
                 }
             }
             MENU | CLEAR | THEME => {
-                if hover {
-                    c.round(inset(r, 1, 1), px(10), PALE, PALE);
+                if heat > 0.0 {
+                    let bg = tint(WHITE, PALE);
+                    c.round(inset(r, 1, 1), px(10), bg, bg);
                 }
                 c.text(
                     match id {
@@ -774,8 +819,9 @@ impl Ui {
                 } else {
                     SOFT
                 };
-                if hover {
-                    c.round(inset(r, px(3), px(7)), px(12), PALE, PALE);
+                if heat > 0.0 {
+                    let bg = tint(WHITE, PALE);
+                    c.round(inset(r, px(3), px(7)), px(12), bg, bg);
                 }
                 c.text(
                     title,
@@ -784,7 +830,15 @@ impl Ui {
                     color,
                     DT_CENTER,
                 );
-                if chosen {
+                let l = self.layout.get();
+                if let Some(mut bar) = self.motion.underline(l, s) {
+                    let tab = l.buttons[3 + (id - ALL) as usize];
+                    bar.left -= tab.left;
+                    bar.right -= tab.left;
+                    bar.top -= tab.top;
+                    bar.bottom -= tab.top;
+                    c.round(bar, px(3), ACCENT, ACCENT);
+                } else if chosen {
                     c.round(
                         rect(px(14), h - px(3), w - px(28), px(3)),
                         px(3),
@@ -796,7 +850,7 @@ impl Ui {
             SELECT_ALL => {
                 let selected = self.selection_count();
                 let total = self.model.borrow().visible.len();
-                c.fill(r, if hover { rgb(0xeef0f4) } else { PALE });
+                c.fill(r, tint(PALE, rgb(0xeef0f4)));
                 c.fill(rect(0, h - 1, w, 1), LINE);
                 c.checkbox(
                     r,
@@ -811,7 +865,7 @@ impl Ui {
                 let i = (id - FIRST_COL) as usize;
                 let m = self.model.borrow();
                 let sorted = m.sort == COLUMNS[i];
-                c.fill(r, if hover { rgb(0xeef0f4) } else { PALE });
+                c.fill(r, tint(PALE, rgb(0xeef0f4)));
                 c.fill(rect(0, h - 1, w, 1), LINE);
                 let icon = if m.descending { "\u{e70d}" } else { "\u{e70e}" };
                 let right = i == 3;
@@ -909,14 +963,15 @@ impl Ui {
         } as u32;
         let selected = state & LVIS_SELECTED != 0;
         let hot = draw.uItemState & CDIS_HOT != 0;
+        let reveal = self.motion.selection(idx);
         c.fill(
             r,
             if selected {
-                WARM
+                Ink::blend(WHITE, WARM, 0.25 + 0.75 * reveal)
             } else if hot {
-                rgb(0xf6f8fc)
+                rgb(0xf6f8fc).into()
             } else {
-                WHITE
+                WHITE.into()
             },
         );
         c.fill(
@@ -924,8 +979,9 @@ impl Ui {
             rgb(0xf0f1f4),
         );
         if selected {
+            let inset = (px(9) as f32 * (1.0 - reveal)).round() as i32;
             c.round(
-                rect(px(5), r.top + px(7), px(3), h - px(14)),
+                rect(px(5), r.top + px(7) + inset, px(3), h - px(14) - 2 * inset),
                 px(3),
                 ACCENT,
                 ACCENT,

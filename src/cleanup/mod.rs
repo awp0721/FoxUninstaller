@@ -35,6 +35,50 @@ pub use keep::{KeepList, KeepPath};
 pub use preview::{estimate_size, preview};
 pub use rules::supports_force;
 pub use shared::SharedPath;
+
+/// Files that may identify a program folder for display only. Do not use
+/// these as cleanup targets. The caller checks the actual files on demand.
+pub(crate) fn app_folder_candidates(entry: &Entry) -> impl Iterator<Item = PathBuf> + '_ {
+    let names = rules::aliases(entry);
+    // Some registrations put a full application EXE in InstallLocation.
+    let declared = entry.location.clone().filter(|path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    });
+    declared
+        .into_iter()
+        .chain(rules::binaries(entry))
+        .filter(move |file| {
+            if entry.component {
+                return false;
+            }
+            let Some(parent) = file.parent() else {
+                return false;
+            };
+            let path = rules::reference_path(parent);
+            shared::specific_folder(&path, |leaf| {
+                rules::segment(leaf)
+                    && (entry.location.as_ref() == Some(file)
+                        || names
+                            .iter()
+                            .any(|n| rules::compact(n) == rules::compact(leaf)))
+            }) && !path.split('\\').any(|s| {
+                matches!(
+                    s,
+                    "cache"
+                        | "temp"
+                        | "tmp"
+                        | "shared"
+                        | "installer"
+                        | "installer cache"
+                        | "common"
+                        | "shared tools"
+                        | "packages"
+                )
+            })
+        })
+}
+
 const PREFIX: &str = ".FoxUndo-";
 pub fn is_isolated(name: &str) -> bool {
     name.strip_prefix(PREFIX)

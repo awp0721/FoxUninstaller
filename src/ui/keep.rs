@@ -151,6 +151,9 @@ impl Ui {
 
     pub(super) fn caution(&self, shared: &[cleanup::SharedPath]) -> String {
         let mut text = String::new();
+        if self.access.elevated {
+            text.push_str("\n\n卸载狐当前具有管理员权限。请核实下方卸载程序的来源，它也可能以管理员身份运行。");
+        }
         for path in shared {
             text.push_str(&format!("\n\n路径重叠　{}\n{}", path.reason, path.path));
         }

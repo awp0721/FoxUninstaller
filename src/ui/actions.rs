@@ -14,6 +14,14 @@ impl Menu {
     fn line(&self) {
         self.add(0, "", MF_SEPARATOR)
     }
+    fn submenu(&self, label: &str, child: Menu) {
+        if !child.0.is_null()
+            && unsafe { AppendMenuW(self.0, MF_POPUP, child.0 as usize, wide(label).as_ptr()) } != 0
+        {
+            // DestroyMenu on the parent also destroys attached submenus.
+            std::mem::forget(child);
+        }
+    }
     fn show(&self, owner: HWND, point: POINT, right: bool) -> u32 {
         unsafe {
             TrackPopupMenu(
@@ -151,6 +159,16 @@ impl Ui {
                 }
                 Event::Paths(id, paths) => self.receive_paths(id, paths),
                 Event::Estimate(id, value) => self.receive_estimate(id, value),
+                Event::GameFolder(id, entry, path) => {
+                    self.resolving_game.set(false);
+                    self.actions();
+                    if self.idle()
+                        && self.entry().as_ref() == Some(&entry)
+                        && unsafe { IsWindowEnabled(self.hwnd) } != 0
+                    {
+                        self.show_installation(id, &entry, path.as_deref());
+                    }
+                }
                 Event::Update(message) => self.update_event(message),
                 Event::WaitingForChildren => {
                     self.queue.borrow_mut().wait_for_children();
@@ -177,6 +195,7 @@ impl Ui {
         !self.scanning.get() && !self.running.get() && !self.confirming.get()
     }
     pub(super) fn actions(&self) {
+        self.sync_motion();
         let count = self.selection_count();
         let entry = self.entry();
         let idle = self.idle();
@@ -215,7 +234,10 @@ impl Ui {
             InvalidateRect(self.hwnd, &bar, 0);
         }
         for (id, on) in [
-            (DETAILS, idle && entry.is_some()),
+            (
+                DETAILS,
+                idle && entry.is_some() && !self.resolving_game.get(),
+            ),
             (PATHS, previewable),
             (UNINSTALL, stop || idle && removable),
             (SCAN, idle && can_scan),
@@ -225,7 +247,8 @@ impl Ui {
             ),
             (
                 FOLDER,
-                idle && entry.as_ref().is_some_and(|e| e.location.is_some()),
+                idle && !self.resolving_game.get()
+                    && entry.as_ref().is_some_and(native::has_folder_candidate),
             ),
             (REFRESH, idle),
             (COMPARE, idle),
@@ -622,6 +645,26 @@ impl Ui {
         }
     }
 
+    fn motion_menu(&self) -> Menu {
+        let menu = Menu::new();
+        for (id, label, choice) in [
+            (MOTION_SYSTEM, "跟随 Windows", None),
+            (MOTION_ON, "始终开启", Some(true)),
+            (MOTION_OFF, "关闭", Some(false)),
+        ] {
+            menu.add(
+                id,
+                label,
+                if choice == self.motion_preference.get() {
+                    MF_CHECKED
+                } else {
+                    0
+                },
+            );
+        }
+        menu
+    }
+
     fn options(&self) {
         let menu = Menu::new();
         let idle = if self.idle() { 0 } else { MF_GRAYED };
@@ -679,9 +722,31 @@ impl Ui {
                 0
             },
         );
+        let motion = if self.motion.enabled() {
+            "界面动画（开）"
+        } else {
+            "界面动画（关）"
+        };
+        menu.submenu(motion, self.motion_menu());
         menu.line();
         menu.add(SYSTEM, "显示系统组件（只读）", flags);
         menu.add(SETTINGS, "在 Windows 设置中管理应用…", 0);
+        if !self.access.elevated {
+            menu.add(
+                ELEVATE,
+                "打开管理员窗口…",
+                if self.can_elevate() { 0 } else { MF_GRAYED },
+            );
+        }
+        menu.add(
+            PROMPT_ADMIN,
+            "启动时请求管理员权限",
+            if self.access.prompt.get() {
+                MF_CHECKED
+            } else {
+                0
+            },
+        );
         menu.line();
         menu.add(
             CHECK_UPDATE,
@@ -820,6 +885,11 @@ impl Ui {
             SELECT_ALL => self.select_all(true),
             THEME => self.choose_theme(Some(!theme::dark())),
             FOLLOW => self.choose_theme(None),
+            MOTION_SYSTEM => self.choose_motion(None),
+            MOTION_ON => self.choose_motion(Some(true)),
+            MOTION_OFF => self.choose_motion(Some(false)),
+            PROMPT_ADMIN => self.toggle_admin_prompt(),
+            ELEVATE => self.open_admin_window(),
             RECOVER | RECEIPTS if self.idle() => self.open_activity(id == RECOVER),
             CLEAR_RECEIPTS if self.idle() => self.clear_receipts(),
             RESCAN => {
@@ -860,15 +930,7 @@ impl Ui {
                 },
                 true,
             ),
-            DETAILS if self.idle() => {
-                if let Some(entry) = self.entry() {
-                    let mut body = entry.detail();
-                    if let Some(reason) = self.issue() {
-                        body = format!("无法常规卸载　{reason}\n\n{body}");
-                    }
-                    native::notice(self.hwnd, &entry.name, &body, false);
-                }
-            }
+            DETAILS | FOLDER if self.idle() => self.request_installation(id),
             SETTINGS => unsafe {
                 let result = windows_sys::Win32::UI::Shell::ShellExecuteW(
                     self.hwnd,
@@ -887,13 +949,6 @@ impl Ui {
                     );
                 }
             },
-            FOLDER => {
-                if let Some(dir) = self.entry().and_then(|e| e.location)
-                    && let Err(err) = native::open_dir(self.hwnd, &dir)
-                {
-                    native::notice(self.hwnd, "无法打开目录", &err, true);
-                }
-            }
             UNINSTALL if self.running.get() => self.stop_queue(),
             UNINSTALL => self.uninstall(),
             LICENSES => {

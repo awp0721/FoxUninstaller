@@ -40,7 +40,7 @@ impl Entry {
             .and_then(|p| p.to_str())
             .unwrap_or("未提供");
         format!(
-            "发布者　{}\n版本　　{}\n安装范围　{}\n安装日期　{}\n登记大小　{}\n\n安装目录\n{}\n\n注册的卸载命令\n{}",
+            "发布者　{}\n版本　　{}\n安装范围　{}\n安装日期　{}\n登记大小　{}\n\n登记的安装目录\n{}\n\n注册的卸载命令\n{}",
             known(&self.publisher),
             known(&self.version),
             self.scope(),

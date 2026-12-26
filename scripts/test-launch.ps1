@@ -142,7 +142,7 @@ if ((Get-Item -LiteralPath $exe).VersionInfo.OriginalFilename -ne 'FoxUninstalle
     throw 'This check requires the Fox Uninstaller executable.'
 }
 $watch=[Diagnostics.Stopwatch]::StartNew()
-$process=Start-Process -FilePath $exe -WorkingDirectory ([IO.Path]::GetDirectoryName($exe)) -WindowStyle Normal -PassThru
+$process=Start-Process -FilePath $exe -ArgumentList '--no-elevate' -WorkingDirectory ([IO.Path]::GetDirectoryName($exe)) -WindowStyle Normal -PassThru
 try {
     $main=[IntPtr]::Zero
     do {

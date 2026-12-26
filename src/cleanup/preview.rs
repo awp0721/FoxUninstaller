@@ -25,7 +25,51 @@ pub fn preview(entry: &Entry, all: &[Entry], cancelled: &impl Fn() -> bool) -> O
     if cancelled() {
         return None;
     }
-    collect(entry, &Roots::system(), &guard, cancelled)
+    let mut preview = collect(entry, &Roots::system(), &guard, cancelled)?;
+    if !cancelled()
+        && let Some(game) = crate::native::steam_install(entry)
+    {
+        // Steam can move a game without updating Windows' InstallLocation.
+        // This evidence is only for browsing and size estimates. Never change
+        // the registration, the catalog or targets of a cleanup operation.
+        let key = rules::reference_path(&game);
+        if preview
+            .install
+            .as_ref()
+            .is_some_and(|(path, _)| rules::reference_path(path) == key)
+        {
+            return Some(preview);
+        }
+        preview.install = None;
+        preview.install_index = None;
+        preview
+            .paths
+            .retain(|p| rules::reference_path(Path::new(&p.path)) != key);
+        let shared = guard.overlaps(entry, &key).next().is_some();
+        preview.paths.insert(
+            0,
+            PreviewPath {
+                label: "游戏目录",
+                path: game.display().to_string(),
+                reason: if shared {
+                    "Steam 安装清单，目录与其他软件重叠"
+                } else {
+                    "来自 Steam 当前游戏库的安装清单"
+                }
+                .into(),
+                policy: if shared {
+                    PathPolicy::Shared
+                } else {
+                    PathPolicy::ReadOnly
+                },
+            },
+        );
+        if !shared && let Ok(stamp) = files::Probe::default().inspect(&game) {
+            preview.install_index = Some(0);
+            preview.install = Some((game, stamp));
+        }
+    }
+    (!cancelled()).then_some(preview)
 }
 
 // A registered command or icon may point at a missing file. Infer a directory
