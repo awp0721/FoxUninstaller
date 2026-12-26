@@ -57,7 +57,7 @@ pub fn clean_text(s: &str) -> bool {
             .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
 
-fn segment(s: &str) -> bool {
+pub(super) fn segment(s: &str) -> bool {
     if !clean_text(s)
         || s.len() > 240
         || s.starts_with('.')
@@ -207,14 +207,14 @@ fn segment(s: &str) -> bool {
     )
 }
 
-fn compact(s: &str) -> String {
+pub(super) fn compact(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
         .collect()
 }
 
-fn aliases(e: &Entry) -> Vec<String> {
+pub(super) fn aliases(e: &Entry) -> Vec<String> {
     let mut values = Vec::new();
     let mut name = e.name.trim();
     if !clean_text(name) {
@@ -273,33 +273,39 @@ pub fn valid_key(k: &KeyPath) -> bool {
     (1..=2).contains(&parts.len()) && parts.iter().all(|s| segment(s))
 }
 
-fn lower(path: &Path) -> String {
+pub(super) fn lower(path: &Path) -> String {
     path.to_string_lossy()
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_lowercase()
 }
+// Normalize separators and interior "." for exclusions only. Keep original
+// spelling for validation so this never expands what can be moved.
+pub(super) fn reference_path(path: &Path) -> String {
+    lower(&path.components().collect::<PathBuf>())
+}
 fn below(base: &str, path: &str) -> bool {
     path == base || path.strip_prefix(base).is_some_and(|s| s.starts_with('\\'))
 }
 
+pub(super) fn binaries(e: &Entry) -> impl Iterator<Item = PathBuf> {
+    let uninstaller = command::plan(e)
+        .ok()
+        .map(|plan| plan.file)
+        .filter(|bin| !bin.ends_with("msiexec.exe"));
+    let icon = command::icon_location(&e.icon)
+        .map(|(bin, _)| bin)
+        .filter(|bin| {
+            bin.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        });
+    uninstaller.into_iter().chain(icon)
+}
+
 fn binary_dirs(e: &Entry) -> Vec<PathBuf> {
-    let mut links = Vec::new();
-    if let Ok(plan) = command::plan(e)
-        && !plan.file.ends_with("msiexec.exe")
-        && let Some(parent) = plan.file.parent()
-    {
-        links.push(parent.to_path_buf());
-    }
-    if let Some((bin, _)) = command::icon_location(&e.icon)
-        && bin
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        && let Some(parent) = bin.parent()
-    {
-        links.push(parent.to_path_buf());
-    }
-    links
+    binaries(e)
+        .filter_map(|bin| bin.parent().map(Path::to_owned))
+        .collect()
 }
 
 fn system_volume(path: &Path) -> bool {
@@ -528,18 +534,27 @@ impl Roots {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Reference {
+    Install,
+    Uninstaller,
+    Icon,
+    Fox,
+}
+
 /// Index shared names and paths once per scan, excluding only the exact entry being reviewed.
 #[derive(Default)]
 pub struct Guard<'a> {
     names: HashMap<String, Vec<&'a Source>>,
-    dirs: Vec<(String, &'a Source)>,
-    files: Vec<(String, Option<&'a Source>)>,
+    paths: Vec<(String, Option<&'a Entry>, Reference)>,
 }
 impl<'a> Guard<'a> {
     pub fn new(all: impl Iterator<Item = &'a Entry>) -> Self {
         let mut guard = Self::default();
         if let Ok(exe) = std::env::current_exe() {
-            guard.files.push((lower(&exe), None))
+            guard
+                .paths
+                .push((reference_path(&exe), None, Reference::Fox))
         }
         for other in all {
             for name in aliases(other)
@@ -555,13 +570,19 @@ impl<'a> Guard<'a> {
                 }
             }
             if let Some(dir) = &other.location {
-                guard.dirs.push((lower(dir), &other.source));
+                guard
+                    .paths
+                    .push((reference_path(dir), Some(other), Reference::Install));
             }
             if let Ok(p) = command::plan(other) {
-                guard.files.push((lower(&p.file), Some(&other.source)))
+                guard
+                    .paths
+                    .push((reference_path(&p.file), Some(other), Reference::Uninstaller))
             }
             if let Some((path, _)) = command::icon_location(&other.icon) {
-                guard.files.push((lower(&path), Some(&other.source)))
+                guard
+                    .paths
+                    .push((reference_path(&path), Some(other), Reference::Icon))
             }
         }
         guard
@@ -572,12 +593,18 @@ impl<'a> Guard<'a> {
             .is_some_and(|owners| owners.iter().any(|&s| s != &entry.source))
     }
     fn conflict(&self, entry: &Entry, path: &str) -> bool {
-        self.files
-            .iter()
-            .any(|(p, owner)| *owner != Some(&entry.source) && below(path, p))
-            || self
-                .dirs
-                .iter()
-                .any(|(p, owner)| *owner != &entry.source && (below(path, p) || below(p, path)))
+        self.overlaps(entry, path).next().is_some()
+    }
+
+    // The same path-boundary checks drive both the exclusion and its explanation.
+    pub(super) fn overlaps<'b>(
+        &'b self,
+        entry: &'b Entry,
+        path: &'b str,
+    ) -> impl Iterator<Item = &'b (String, Option<&'a Entry>, Reference)> {
+        self.paths.iter().filter(move |(p, owner, kind)| {
+            owner.map(|e| &e.source) != Some(&entry.source)
+                && (below(path, p) || (*kind == Reference::Install && below(p, path)))
+        })
     }
 }

@@ -22,7 +22,7 @@ fn invalid() -> io::Error {
     io::Error::other("路径、文件标识或链接不符合安全条件。")
 }
 
-fn dir(path: &Path, write: bool, lock: bool) -> io::Result<File> {
+pub(super) fn dir(path: &Path, write: bool, lock: bool) -> io::Result<File> {
     let file = File::options()
         // An attribute-only handle is exempt from Windows share checks. Request directory
         // read access while pinning so FILE_SHARE_DELETE being absent actually blocks swaps.
@@ -58,7 +58,7 @@ pub fn parents(path: &Path) -> io::Result<Vec<File>> {
     Ok(locks)
 }
 
-fn stamp(f: &File) -> io::Result<Stamp> {
+pub(super) fn stamp(f: &File) -> io::Result<Stamp> {
     let mut i = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut i) } == 0 {
         return Err(io::Error::last_os_error());
@@ -124,7 +124,7 @@ pub fn inspect(path: &Path) -> io::Result<Stamp> {
     Probe::default().inspect(path)
 }
 
-fn rename(f: &File, to: &Path) -> io::Result<()> {
+pub(crate) fn rename(f: &File, to: &Path) -> io::Result<()> {
     let name: Vec<_> = to.as_os_str().encode_wide().collect();
     if name.len() > 32760 || name.contains(&0) {
         return Err(invalid());

@@ -38,7 +38,7 @@ impl Drop for Menu {
     }
 }
 
-fn notify(tx: &Sender<Event>, hwnd: isize, event: Event) -> bool {
+pub(super) fn notify(tx: &Sender<Event>, hwnd: isize, event: Event) -> bool {
     tx.send(event).is_ok() && unsafe { PostMessageW(hwnd as HWND, DATA_READY, 0, 0) } != 0
 }
 
@@ -111,6 +111,8 @@ impl Ui {
             match event {
                 Event::Entries(seq, scan) if self.generation.load(Ordering::Relaxed) == seq => {
                     let n = scan.items.len();
+                    self.sidebar.clear_cache();
+                    self.sidebar.awaiting_refresh.set(false);
                     self.scanning.set(false);
                     self.icons.replace((0..n).map(|_| None).collect());
                     let prefix = if scan.skipped > 0 {
@@ -120,6 +122,7 @@ impl Ui {
                     };
                     self.note(format!("{prefix}{}", self.clock()));
                     self.update_model(|m| m.replace(scan.items), true);
+                    self.schedule_updates();
                 }
                 Event::Images(seq, pairs) if self.generation.load(Ordering::Relaxed) == seq => {
                     let mut icons = self.icons.borrow_mut();
@@ -129,6 +132,13 @@ impl Ui {
                         }
                     }
                     invalidate(self.list);
+                }
+                Event::Paths(id, paths) => self.receive_paths(id, paths),
+                Event::Estimate(id, value) => self.receive_estimate(id, value),
+                Event::Update(message) => self.update_event(message),
+                Event::WaitingForChildren => {
+                    self.queue.borrow_mut().wait_for_children();
+                    self.note(self.queue.borrow().progress());
                 }
                 Event::Finished(outcome) => {
                     self.queue.borrow_mut().complete(outcome);
@@ -148,6 +158,7 @@ impl Ui {
                     }
                 }
                 Event::Applied(result) => {
+                    self.sidebar.awaiting_refresh.set(true);
                     self.worker_done();
                     match result {
                         Ok(report) => {
@@ -168,7 +179,7 @@ impl Ui {
         }
     }
 
-    fn idle(&self) -> bool {
+    pub(super) fn idle(&self) -> bool {
         !self.scanning.get() && !self.running.get() && !self.confirming.get()
     }
     pub(super) fn actions(&self) {
@@ -177,12 +188,17 @@ impl Ui {
         let idle = self.idle();
         let stop = self.running.get() && self.queue.borrow().can_stop();
         let removable = count > 1 || entry.is_some() && self.issue().is_none();
+        let previewable = idle
+            && !self.sidebar.awaiting_refresh.get()
+            && entry.as_ref().is_some_and(|e| !e.component);
+        self.sync_preview(previewable);
         let bar = self.layout.get().status;
         unsafe {
             InvalidateRect(self.hwnd, &bar, 0);
         }
         for (id, on) in [
             (DETAILS, idle && entry.is_some()),
+            (PATHS, previewable),
             (UNINSTALL, stop || idle && removable),
             (
                 SCAN,
@@ -228,13 +244,18 @@ impl Ui {
             false,
         );
     }
-    fn worker_done(&self) {
+    pub(super) fn worker_done(&self) {
         self.running.set(false);
         self.applying.set(false);
         self.note(self.clock());
         self.actions();
     }
-    fn work(&self, label: &str, writing: bool, task: impl FnOnce() -> Event + Send + 'static) {
+    pub(super) fn work(
+        &self,
+        label: &str,
+        writing: bool,
+        task: impl FnOnce() -> Event + Send + 'static,
+    ) {
         if !self.idle() {
             return;
         }
@@ -254,19 +275,27 @@ impl Ui {
             native::notice(self.hwnd, "未能开始操作", &e.to_string(), true);
         }
     }
+    fn scan_catalog(&self, mode: cleanup::Mode) -> Arc<Vec<Entry>> {
+        if mode == cleanup::Mode::After {
+            self.last_catalog.borrow().clone()
+        } else {
+            self.catalog_snapshot()
+        }
+    }
     fn scan(&self, entries: Vec<Entry>, mode: cleanup::Mode) {
         if entries.is_empty() {
             return;
         }
+        let before = self.scan_catalog(mode);
         self.work(
             "正在检查软件目录和注册表…",
             false,
-            move || Event::Matches(mode, cleanup::scan(&entries, mode)),
+            move || Event::Matches(mode, cleanup::scan(&entries, mode, &before)),
         );
     }
     fn review_scan(&self, mode: cleanup::Mode, result: cleanup::Scan) {
         use cleanup::Mode::*;
-        let count = result.items.len();
+        let count = result.items.len() + result.shared.len();
         let skipped = if result.skipped > 0 {
             format!(" 已跳过 {} 项。", result.skipped)
         } else {
@@ -284,34 +313,30 @@ impl Ui {
         }
         let (title, hint, primary) = match mode {
             Preview => (
-                "扫描残留",
-                "软件仍在安装列表中，以下是可能正在使用的路径，仅供预览。常规卸载成功后会重新扫描。",
-                None,
+                "卸载预检",
+                "勾选要保留的路径。仅影响卸载狐本次运行期间的隔离操作，厂商卸载器仍可能删除数据。请先备份重要文件。",
+                "清理时保留",
             ),
             After => (
                 "卸载后残留",
-                "同名项可能包含设置和用户数据。勾选需要隔离的项目，可在恢复中心撤销。",
-                Some("隔离所选"),
+                "勾选需要隔离的项目。灰色项会跳过。请核对个人设置和用户数据，隔离后可在恢复中心撤销。",
+                "隔离所选",
             ),
             Force => (
                 "强制卸载",
                 "不运行原卸载器。请先退出软件，勾选专属目录或卸载登记。仅隔离登记不会移除程序文件。",
-                Some("继续强制卸载"),
+                "继续强制卸载",
             ),
         };
-        let rows = result
-            .items
-            .iter()
-            .map(|c| {
-                if primary.is_some() {
-                    review::Row::choice(c.title(), c.detail(), false)
-                } else {
-                    review::Row::info(c.title(), c.detail())
-                }
-            })
-            .collect();
+        let (rows, selectable) = self.scan_rows(&result, mode);
+        let primary = (selectable > 0).then_some(primary);
+        let hint = if selectable == 0 {
+            "没有可选项。选择一行查看原因，已保留的路径可在菜单的「本次保留清单」中管理。"
+        } else {
+            hint
+        };
         let pick = self.review(
-            &format!("{title}   ·   {count} 项"),
+            &format!("{title}   ·   {count} 项   ·   可选 {selectable} 项"),
             &format!("{hint}{skipped}"),
             rows,
             primary,
@@ -321,8 +346,15 @@ impl Ui {
             let chosen: Vec<_> = choice
                 .indices
                 .iter()
-                .map(|&idx| result.items[idx].clone())
+                .filter_map(|&idx| result.items.get(idx).cloned())
                 .collect();
+            if mode == Preview {
+                self.add_kept(chosen.iter().filter_map(cleanup::Candidate::keep_path));
+                return;
+            }
+            if chosen.is_empty() {
+                return;
+            }
             let n = chosen.len();
             let only_registration = chosen.iter().all(cleanup::Candidate::registration);
             let retains_registration =
@@ -351,8 +383,10 @@ impl Ui {
                 )
             };
             if native::approve(self.hwnd, &title, message, action) {
+                let keep = self.keep.borrow().clone();
+                let before = self.scan_catalog(mode);
                 self.work("正在隔离所选项目…", true, move || {
-                    Event::Applied(cleanup::isolate(chosen, mode))
+                    Event::Applied(cleanup::isolate(chosen, mode, &keep, &before))
                 });
                 return;
             }
@@ -413,10 +447,12 @@ impl Ui {
 
     fn choose_batch(&self, entries: &[Entry]) -> Option<Vec<Entry>> {
         let mut enabled = 0;
+        let overlaps = self.uninstall_overlaps(entries);
         let rows = entries
             .iter()
-            .map(|e| {
-                let title = format!(
+            .zip(&overlaps)
+            .map(|(e, shared)| {
+                let mut title = format!(
                     "{}   ·   {}   ·   {}",
                     e.name,
                     catalog::known(&e.version),
@@ -429,10 +465,28 @@ impl Ui {
                     return review::Row::info(title, "无法解析卸载命令。".into());
                 };
                 enabled += 1;
-                review::Row::choice(title, format!("\"{}\" {}", p.file.display(), p.args), true)
+                if !shared.is_empty() {
+                    title = format!("路径重叠   ·   {title}");
+                }
+                review::Row::choice(
+                    title,
+                    format!(
+                        "\"{}\" {}{}",
+                        p.file.display(),
+                        p.args,
+                        self.caution(shared)
+                    ),
+                    true,
+                )
             })
             .collect();
-        let hint = "请核对每个卸载程序的路径和参数。按列表顺序逐个启动，取消、失败或无法确认结果时停止。灰色项将跳过。";
+        let hint = if !self.keep.borrow().paths().is_empty() {
+            "保留清单仅约束卸载狐，厂商卸载器仍可能删除数据。请核对命令和重叠路径，取消或结果不明确时停止。"
+        } else if overlaps.iter().any(|s| !s.is_empty()) {
+            "部分目录也被其他软件引用。选择标有「路径重叠」的行查看详情。请核对命令，取消或结果不明确时停止。"
+        } else {
+            "请核对每个卸载程序的路径和参数。按列表顺序逐个启动，取消、失败或无法确认结果时停止。灰色项将跳过。"
+        };
         let choice = self.review(
             "确认批量卸载",
             hint,
@@ -457,7 +511,8 @@ impl Ui {
                 let Ok(plan) = command::plan(e) else { return };
                 self.confirming.set(true);
                 self.actions();
-                let yes = native::confirm(self.hwnd, e, &plan);
+                let shared = self.uninstall_overlaps(&entries);
+                let yes = native::confirm(self.hwnd, e, &plan, &self.caution(&shared[0]));
                 self.confirming.set(false);
                 self.actions();
                 if !yes {
@@ -495,39 +550,42 @@ impl Ui {
         };
         self.note(self.queue.borrow().progress());
         self.actions();
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<(), batch::Outcome> {
             // The modal loop and each external uninstaller can both change later entries.
             if !registry::unchanged(&entry) {
-                return Err("卸载登记发生变化，请刷新后重新核对。".into());
+                return Err(batch::Outcome::Failed(
+                    "卸载登记发生变化，请刷新后重新核对。".into(),
+                ));
             }
-            let plan = command::plan(&entry)?;
+            let plan = command::plan(&entry).map_err(|e| batch::Outcome::Failed(e.into()))?;
             let msi = plan.file.ends_with("msiexec.exe");
-            let Some(child) = native::start(self.hwnd, &plan)? else {
-                self.queue
-                    .borrow_mut()
-                    .complete(batch::Outcome::new(None, msi, false));
-                self.finish_queue();
-                return Ok(());
+            let Some(child) = native::start(self.hwnd, &plan).map_err(batch::Outcome::Failed)?
+            else {
+                return Err(batch::Outcome::Unverified("Windows 未返回卸载进程句柄。"));
             };
             let tx = self.tx.clone();
             let hwnd = self.hwnd as isize;
             thread::Builder::new()
                 .name("uninstaller".into())
                 .spawn(move || {
-                    let result = batch::check_exit(&entry, child.wait(), msi);
+                    let exit = child.wait(|| {
+                        notify(&tx, hwnd, Event::WaitingForChildren);
+                    });
+                    let result = batch::check_exit(&entry, exit, msi);
                     notify(&tx, hwnd, Event::Finished(result));
                 })
-                .map_err(|_| "已启动卸载程序，但无法等候进程退出。请完成后手动刷新。")?;
+                .map_err(|_| batch::Outcome::Unverified("已启动卸载程序，但无法等候进程退出。"))?;
             Ok(())
         })();
-        if let Err(reason) = result {
-            self.queue.borrow_mut().fail(reason);
+        if let Err(outcome) = result {
+            self.queue.borrow_mut().complete(outcome);
             self.finish_queue();
         }
     }
     fn finish_queue(&self) {
         let mut queue = self.queue.take();
         queue.finalize();
+        self.sidebar.awaiting_refresh.set(true);
         self.worker_done();
         let n = queue.removed.len();
         if queue.multiple() || n == 0 {
@@ -537,11 +595,14 @@ impl Ui {
             );
             self.results(
                 &title,
-                "仅统计卸载程序正常退出且登记已移除的应用。其余项目请查看下方说明。",
+                "仅统计卸载器正常退出、受跟踪的子进程已结束且登记已移除的应用。其余项目请查看下方说明。",
                 queue.reports,
             );
         }
         if n > 0 || !queue.deferred.is_empty() {
+            // Refresh is disabled throughout the queue. Retain the original
+            // catalog even when F5 replaces the live list before a rescan.
+            self.last_catalog.replace(self.catalog_snapshot());
             // A bootstrapper may outlive its launcher. A manual rescan still requires a
             // confirmed missing registration before any cleanup action becomes available.
             self.last_removed.replace(
@@ -583,6 +644,20 @@ impl Ui {
         );
         menu.line();
         menu.add(
+            KEEP_LIST,
+            &format!("本次保留清单（{}）…", self.keep.borrow().paths().len()),
+            if self.idle() { 0 } else { MF_GRAYED },
+        );
+        menu.add(
+            PATHS,
+            "选中时预览关联路径\tCtrl+I",
+            if self.sidebar.collapsed.get() {
+                0
+            } else {
+                MF_CHECKED
+            },
+        );
+        menu.add(
             THEME,
             "深色模式",
             if theme::dark() { MF_CHECKED } else { 0 },
@@ -599,6 +674,30 @@ impl Ui {
         menu.line();
         menu.add(SYSTEM, "显示系统组件（只读）", flags);
         menu.add(SETTINGS, "在 Windows 设置中管理应用…", 0);
+        menu.line();
+        menu.add(
+            CHECK_UPDATE,
+            &self.updates.label(),
+            if self.idle() && self.updates.can_check() {
+                0
+            } else {
+                MF_GRAYED
+            },
+        );
+        menu.add(
+            CHANGELOG,
+            "更新日志…",
+            if self.idle() { 0 } else { MF_GRAYED },
+        );
+        menu.add(
+            AUTO_UPDATE,
+            "启动后检查更新",
+            if self.updates.automatic.get() {
+                MF_CHECKED
+            } else {
+                0
+            },
+        );
         menu.line();
         menu.add(ABOUT, "关于与快捷键", 0);
         menu.add(LICENSES, "开源许可", 0);
@@ -679,7 +778,7 @@ impl Ui {
         add(DETAILS, "软件详情\tEnter");
         add(FOLDER, "打开安装目录");
         menu.line();
-        add(SCAN, "扫描残留…");
+        add(SCAN, "卸载预检…");
         add(FORCE, "强制卸载…");
         if self.issue().is_some() {
             menu.add(SETTINGS, "在 Windows 设置中管理应用…", 0);
@@ -706,6 +805,17 @@ impl Ui {
             return;
         }
         match id {
+            AUTO_UPDATE => self.toggle_update_check(),
+            CHECK_UPDATE if self.idle() && self.updates.can_check() => self.check_updates(),
+            CHANGELOG if self.idle() => self.open_changelog(),
+            KEEP_PATH if self.idle() => self.toggle_keep(),
+            KEEP_LIST if self.idle() => self.manage_kept(),
+            PATHS | HIDE_PATHS => {
+                self.sidebar
+                    .collapsed
+                    .set(id == HIDE_PATHS || !self.sidebar.collapsed.get());
+                self.actions();
+            }
             REFRESH => self.refresh(),
             SELECT_ALL => self.select_all(true),
             THEME => self.choose_theme(Some(!theme::dark())),
@@ -798,7 +908,7 @@ impl Ui {
             ABOUT => native::notice(
                 self.hwnd,
                 &format!("Fox Uninstaller  {}", env!("CARGO_PKG_VERSION")),
-                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nEsc　　　清空搜索\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 确认卸载\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n可勾选多项或使用 Ctrl、Shift 批量卸载。扫描在卸载前仅供预览。隔离项可从恢复中心撤销。系统组件只供查看。",
+                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + I　关联路径预览\nEsc　　　清空搜索\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 确认卸载\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n可勾选多项或使用 Ctrl、Shift 批量卸载。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
                 false,
             ),
             _ => {}

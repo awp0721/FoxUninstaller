@@ -1,9 +1,21 @@
 windows-sys 0.61.2 and windows-link 0.2.1
 https://github.com/microsoft/windows-rs
 
+serde_json 1.0.157 and serde_core 1.0.230
+https://github.com/serde-rs/json
+https://github.com/serde-rs/serde
+
+itoa 1.0.19 and zmij 1.0.23
+https://github.com/dtolnay/itoa
+https://github.com/dtolnay/zmij
+
+memchr 2.8.4
+https://github.com/BurntSushi/memchr
+
 MIT License
 
 Copyright (c) Microsoft Corporation.
+Copyright (c) 2015 Andrew Gallant (memchr)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

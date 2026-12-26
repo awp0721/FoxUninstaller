@@ -8,6 +8,7 @@ mod command;
 mod native;
 mod registry;
 mod ui;
+mod update;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()

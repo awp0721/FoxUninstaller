@@ -1,24 +1,39 @@
 //! Two stages: discover exact matches for review, then re-check each chosen target.
 //! No uninstaller code is run by force removal. Nothing is erased at isolation time.
+mod estimate;
 mod files;
+mod keep;
 mod keys;
+mod preview;
 mod rules;
+mod shared;
 #[cfg(test)]
 mod tests;
 mod vault;
 #[cfg(test)]
-pub(crate) use tests::fake_uninstaller;
+pub(crate) use tests::{fake_uninstaller, sample_scan};
 
 use crate::{catalog::Entry, registry};
 use rules::{Guard, Roots};
-use std::{collections::HashSet, io, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::PathBuf,
+};
 use vault::Vault;
 use windows_sys::{
     Win32::System::{Com::CoCreateGuid, Registry::KEY_WOW64_32KEY},
     core::GUID,
 };
 
+pub use estimate::Estimate;
+pub(crate) use files::{parents as pin_ancestors, rename as rename_handle};
+#[cfg(test)]
+pub(crate) use keep::test_folder;
+pub use keep::{KeepList, KeepPath};
+pub use preview::{estimate_size, preview};
 pub use rules::supports_force;
+pub use shared::SharedPath;
 const PREFIX: &str = ".FoxUndo-";
 pub fn is_isolated(name: &str) -> bool {
     name.strip_prefix(PREFIX)
@@ -43,6 +58,32 @@ struct Stamp {
     identity: String,
     revision: u64,
 }
+
+/// Sidebar rows are display data. They cannot be submitted for isolation.
+#[derive(Clone, Debug)]
+pub struct PreviewPath {
+    pub label: &'static str,
+    pub path: String,
+    pub reason: String,
+    pub policy: PathPolicy,
+}
+
+#[derive(Clone, Debug)]
+pub enum PathPolicy {
+    CanKeep(KeepPath),
+    Shared,
+    ReadOnly,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Preview {
+    pub paths: Vec<PreviewPath>,
+    pub skipped: usize,
+    pub stale: bool,
+    pub install_index: Option<usize>,
+    install: Option<(PathBuf, Stamp)>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct KeyPath {
     user: bool,
@@ -105,6 +146,12 @@ pub struct Candidate {
     stamp: Stamp,
 }
 impl Candidate {
+    pub fn keep_path(&self) -> Option<KeepPath> {
+        KeepPath::from_target(&self.target)
+    }
+    pub fn kept(&self, keep: &KeepList) -> bool {
+        keep.blocks(&self.target)
+    }
     pub fn registration(&self) -> bool {
         self.target.registration()
     }
@@ -132,7 +179,19 @@ impl Candidate {
 #[derive(Default)]
 pub struct Scan {
     pub items: Vec<Candidate>,
+    // Conflicting paths are informational only, never actions.
+    pub shared: Vec<(String, SharedPath)>,
     pub skipped: usize,
+}
+pub fn overlaps<'a>(
+    entries: &[Entry],
+    all: impl Iterator<Item = &'a Entry>,
+) -> Vec<Vec<SharedPath>> {
+    let guard = Guard::new(all);
+    entries
+        .iter()
+        .map(|entry| guard.shared_paths(entry))
+        .collect()
 }
 fn eligible(e: &Entry, mode: Mode) -> bool {
     !e.component
@@ -142,10 +201,10 @@ fn eligible(e: &Entry, mode: Mode) -> bool {
             Mode::Force => supports_force(e) && registry::unchanged(e),
         }
 }
-pub fn scan(entries: &[Entry], mode: Mode) -> Scan {
-    discover(entries, mode, &Roots::system())
+pub fn scan(entries: &[Entry], mode: Mode, before: &[Entry]) -> Scan {
+    discover(entries, mode, &Roots::system(), before)
 }
-fn discover(entries: &[Entry], mode: Mode, roots: &Roots) -> Scan {
+fn discover(entries: &[Entry], mode: Mode, roots: &Roots, before: &[Entry]) -> Scan {
     let mut scan = Scan::default();
     if mode == Mode::Force && entries.len() != 1 {
         scan.skipped = entries.len();
@@ -153,7 +212,17 @@ fn discover(entries: &[Entry], mode: Mode, roots: &Roots) -> Scan {
     }
     let current = registry::enumerate();
     scan.skipped = current.skipped;
-    let guard = Guard::new(current.items.iter().map(|i| &i.data));
+    // A batch can remove both registrations for a shared directory. Earlier
+    // registrations can only veto targets, never establish their eligibility.
+    let now: HashMap<_, _> = current
+        .items
+        .iter()
+        .map(|i| (&i.data.source, &i.data))
+        .collect();
+    let prior = before
+        .iter()
+        .filter(|e| now.get(&e.source).copied() != Some(*e));
+    let guard = Guard::new(current.items.iter().map(|i| &i.data).chain(prior));
     let mut seen = HashSet::new();
     let mut cache = files::Probe::default();
     for e in entries {
@@ -161,6 +230,12 @@ fn discover(entries: &[Entry], mode: Mode, roots: &Roots) -> Scan {
             scan.skipped += 1;
             continue;
         }
+        scan.shared.extend(
+            guard
+                .shared_paths(e)
+                .into_iter()
+                .map(|path| (e.name.clone(), path)),
+        );
         for target in roots.targets(e, mode == Mode::Force, &guard) {
             if !seen.insert(target.address().to_lowercase()) {
                 continue;
@@ -282,7 +357,12 @@ impl Report {
     }
 }
 
-pub fn isolate(chosen: Vec<Candidate>, mode: Mode) -> io::Result<Report> {
+pub fn isolate(
+    chosen: Vec<Candidate>,
+    mode: Mode,
+    keep: &KeepList,
+    before: &[Entry],
+) -> io::Result<Report> {
     if mode == Mode::Preview || chosen.is_empty() {
         return Err(io::Error::other("当前仅可预览。"));
     }
@@ -297,7 +377,7 @@ pub fn isolate(chosen: Vec<Candidate>, mode: Mode) -> io::Result<Report> {
         .collect();
     let roots = Roots::system();
     let vault = Vault::system(true)?;
-    isolate_in(chosen, mode, &entries, &roots, &vault)
+    isolate_in(chosen, mode, &entries, &roots, &vault, keep, before)
 }
 fn isolate_in(
     mut chosen: Vec<Candidate>,
@@ -305,13 +385,17 @@ fn isolate_in(
     entries: &[Entry],
     roots: &Roots,
     vault: &Vault,
+    keep: &KeepList,
+    before: &[Entry],
 ) -> io::Result<Report> {
-    let now = discover(entries, mode, roots);
+    let now = discover(entries, mode, roots, before);
     let mut report = Report::default();
     // Never hide a registration if a selected file or preference could not be moved.
     chosen.sort_by_key(|c| c.target.registration());
     for c in chosen {
-        let op = if c.target.registration() && report.successes < report.rows.len() {
+        let op = if c.kept(keep) {
+            Err(io::Error::other("与本次保留清单重叠，已跳过隔离。"))
+        } else if c.target.registration() && report.successes < report.rows.len() {
             Err(io::Error::other("其他项目未全部隔离，已保留卸载登记。"))
         } else if mode == Mode::Preview || !now.items.contains(&c) || !eligible(&c.entry, mode) {
             Err(io::Error::other("软件或目标已变化，请重新扫描。"))

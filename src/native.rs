@@ -1,9 +1,12 @@
-//! Native ownership and action boundaries. Only the OS confirmation path can start a program.
+//! Native ownership and action boundaries.
+mod process;
+
 use crate::{
     catalog::Entry,
     command::{self, Plan, local_drive},
     wide,
 };
+pub use process::start;
 use std::{
     mem::size_of,
     os::windows::ffi::OsStrExt,
@@ -11,8 +14,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
-    System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
+    Foundation::HWND,
     UI::{Controls::*, Shell::*, WindowsAndMessaging::*},
 };
 
@@ -101,7 +103,7 @@ pub fn notice(parent: HWND, title: &str, body: &str, error: bool) {
     }
 }
 
-pub fn confirm(parent: HWND, entry: &Entry, plan: &Plan) -> bool {
+pub fn confirm(parent: HWND, entry: &Entry, plan: &Plan, caution: &str) -> bool {
     const UNINSTALL: i32 = 1050;
     let label = wide("继续卸载");
     let button = TASKDIALOG_BUTTON {
@@ -110,7 +112,7 @@ pub fn confirm(parent: HWND, entry: &Entry, plan: &Plan) -> bool {
     };
     let header = wide(&format!("卸载「{}」？", entry.name));
     let content = wide(&format!(
-        "将启动该软件登记的卸载程序。请先保存工作，并核对程序路径。{}",
+        "将启动该软件登记的卸载程序。请先保存工作，并核对程序路径。{}{caution}",
         if entry.source.user {
             ""
         } else {
@@ -212,64 +214,6 @@ pub fn open_dir(parent: HWND, dir: &Path) -> Result<(), String> {
     }
 }
 
-/// An independently owned process handle; dropping it never terminates the child.
-pub struct Process(isize);
-impl Drop for Process {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0 as HANDLE);
-        }
-    }
-}
-impl Process {
-    pub fn wait(self) -> Option<u32> {
-        let mut code = 0;
-        let h = self.0 as HANDLE;
-        unsafe {
-            if WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0
-                && GetExitCodeProcess(h, &mut code) != 0
-            {
-                Some(code)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-pub fn start(parent: HWND, plan: &Plan) -> Result<Option<Process>, String> {
-    if !local_drive(&plan.file) || !plan.file.is_file() {
-        return Err(format!(
-            "找不到本地卸载程序。\n\n{}\n\n请刷新列表，或通过 Windows 设置管理此软件。",
-            plan.file.display()
-        ));
-    }
-    let file = wide_path(&plan.file);
-    let args = wide(&plan.args);
-    let dir = plan.file.parent().map(wide_path);
-    // Do not elevate Fox, use 'runas', interpolate a shell command, or split arguments again.
-    let mut sei = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        hwnd: parent,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpVerb: windows_sys::core::w!("open"),
-        lpFile: file.as_ptr(),
-        lpParameters: args.as_ptr(),
-        lpDirectory: dir.as_ref().map_or(null(), |p| p.as_ptr()),
-        nShow: if cfg!(test) { SW_HIDE } else { SW_SHOWNORMAL },
-        ..Default::default()
-    };
-    if unsafe { ShellExecuteExW(&mut sei) } == 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(if err.raw_os_error() == Some(1223) {
-            "操作已取消。".into()
-        } else {
-            format!("Windows 未能启动卸载程序。\n\n{err}")
-        });
-    }
-    Ok((!sei.hProcess.is_null()).then(|| Process(sei.hProcess as isize)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,7 +258,7 @@ mod tests {
             std::env::current_exe().unwrap().display()
         );
         let p = command::plan(&entry).unwrap();
-        assert!(!confirm(null_mut(), &entry, &p));
+        assert!(!confirm(null_mut(), &entry, &p, "请核对共享目录。"));
         assert!(!approve(null_mut(), "测试清理", "自动取消测试", "确认隔离"));
     }
 
@@ -336,7 +280,8 @@ mod tests {
         );
         let cmd = command::plan(&app).unwrap();
         assert_eq!(cmd.file, path);
-        assert_eq!(start(null_mut(), &cmd).unwrap().unwrap().wait(), Some(73));
+        let child = start(null_mut(), &cmd).unwrap().unwrap();
+        assert_eq!(child.wait(|| panic!("no children expected")), Ok(73));
     }
     #[test]
     fn absent_executable_fails_closed() {

@@ -1,6 +1,9 @@
 # Launch only the built Fox Uninstaller window. Never send an uninstall or cleanup command.
 [CmdletBinding()]
-param([string]$Path = (Join-Path $PSScriptRoot '..\dist\FoxUninstaller.exe'))
+param(
+    [string]$Path = (Join-Path $PSScriptRoot '..\dist\FoxUninstaller.exe'),
+    [switch]$TestUpdates
+)
 $ErrorActionPreference='Stop'
 if (-not ('FoxLaunchCheck' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -22,6 +25,41 @@ public static class FoxLaunchCheck {
     public static int Count(IntPtr list) {return Message(list, 0x1004, null);}
     public static void Query(IntPtr edit, string text) {
         if(Message(edit, 0x000C, text) == 0) throw new Exception("Cannot change search text");
+    }
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr h, uint msg, UIntPtr wp, IntPtr lp);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder text, int count);
+    public static string ReadReleaseDialog(IntPtr main, uint pid, bool history) {
+        // Only issue CHECK_UPDATE / CHANGELOG. Never activate a download button.
+        uint owner;
+        if (GetWindowThreadProcessId(main, out owner) == 0 || owner != pid ||
+            !PostMessageW(main, 0x111, new UIntPtr(history ? 135u : 134u), IntPtr.Zero))
+            throw new Exception("Could not request release information.");
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        while (timer.Elapsed.TotalSeconds < 50) {
+            System.Threading.Thread.Sleep(60);
+            var d = GetWindow(main, 6); // GW_ENABLEDPOPUP
+            if (d == main || d == IntPtr.Zero || !IsWindowVisible(d) ||
+                GetWindowThreadProcessId(d, out owner) == 0 || owner != pid) continue;
+            var list = GetDlgItem(d, 301);
+            var body = GetDlgItem(d, 302);
+            if (list == IntPtr.Zero || body == IntPtr.Zero) continue;
+            try {
+                var title = new System.Text.StringBuilder(256);
+                GetWindowTextW(d, title, title.Capacity);
+                int n = Message(list, 0x18B, null); // LB_GETCOUNT
+                if (n < 1 || Message(body, 0xE, null) < 1 ||
+                    title.ToString().StartsWith("\u65e0\u6cd5") ||
+                    (history && IsWindowVisible(GetDlgItem(d, 304))))
+                    throw new Exception("Release check failed: " + title);
+                return title + " (" + n + " entries)";
+            } finally {
+                PostMessageW(d, 0x10, UIntPtr.Zero, IntPtr.Zero);
+                for (int i = 0; i < 80 && !IsWindowEnabled(main); i++)
+                    System.Threading.Thread.Sleep(25);
+            }
+        }
+        throw new Exception("Release dialog did not open.");
     }
 }
 '@
@@ -62,6 +100,10 @@ try {
         throw 'The list or main window was not restored.'
     }
     Write-Output "Normal launch and search passed. $before visible rows after clearing search. Uptime $($watch.ElapsedMilliseconds) ms."
+    if ($TestUpdates) {
+        [FoxLaunchCheck]::ReadReleaseDialog($main,$process.Id,$false)
+        [FoxLaunchCheck]::ReadReleaseDialog($main,$process.Id,$true)
+    }
 } finally {
     if (!$process.HasExited) {
         [void]$process.CloseMainWindow()

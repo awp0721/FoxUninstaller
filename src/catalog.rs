@@ -40,7 +40,7 @@ impl Entry {
             .and_then(|p| p.to_str())
             .unwrap_or("未提供");
         format!(
-            "发布者　{}\n版本　　{}\n安装范围　{}\n安装日期　{}\n估计大小　{}\n\n安装目录\n{}\n\n注册的卸载命令\n{}",
+            "发布者　{}\n版本　　{}\n安装范围　{}\n安装日期　{}\n登记大小　{}\n\n安装目录\n{}\n\n注册的卸载命令\n{}",
             known(&self.publisher),
             known(&self.version),
             self.scope(),
@@ -57,15 +57,25 @@ pub fn known(text: &str) -> &str {
 }
 
 pub fn size(value: Option<u64>) -> String {
-    let Some(kib) = value.filter(|v| *v > 0) else {
-        return "—".to_owned();
-    };
-    if kib < 1024 {
-        return format!("{kib} KB");
+    match value {
+        None => "—".to_owned(),
+        Some(0) => "0 B".to_owned(),
+        Some(kib) if kib < 1024 => format!("{kib} KB"),
+        Some(kib) => format_kib(kib as f64),
     }
-    let mut v = kib as f64;
+}
+
+pub fn byte_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format_kib(bytes as f64 / 1024.0)
+    }
+}
+
+fn format_kib(mut v: f64) -> String {
     let mut unit = "KB";
-    for next in ["MB", "GB", "TB", "PB"] {
+    for next in ["MB", "GB", "TB", "PB", "EB", "ZB"] {
         if v < 1024.0 {
             break;
         }
@@ -142,6 +152,7 @@ pub struct Item {
     pub data: Entry,
     pub amount: String,
     pub issue: Option<&'static str>,
+    estimated_bytes: Option<u64>,
     name_key: String,
     publisher_key: String,
     query: String,
@@ -160,11 +171,28 @@ impl Item {
         Self {
             amount: size(data.kib),
             issue: crate::command::unavailable(&data),
+            estimated_bytes: None,
             data,
             name_key,
             publisher_key,
             query,
         }
+    }
+
+    // Only complete scans can fill a gap. Keep the registry snapshot intact for
+    // the exact comparisons performed before uninstalling or isolating anything.
+    pub fn set_estimate(&mut self, bytes: u64) {
+        if self.data.kib.is_none() {
+            self.estimated_bytes = Some(bytes);
+            self.amount = format!("≈{}", byte_size(bytes));
+        }
+    }
+
+    fn size_bytes(&self) -> Option<u128> {
+        self.data
+            .kib
+            .map(|kib| u128::from(kib) * 1024)
+            .or_else(|| self.estimated_bytes.map(u128::from))
     }
 
     pub fn field(&self, col: Column) -> &str {
@@ -189,6 +217,7 @@ pub struct Catalog {
     pub descending: bool,
     pub total_kib: u64,
     pub known_sizes: usize,
+    pub estimated_sizes: usize,
 }
 
 /// Sort runs of digits numerically without overflowing on vendor-specific build numbers.
@@ -235,10 +264,23 @@ impl Catalog {
     pub fn row(&self, index: usize) -> Option<&Item> {
         self.visible.get(index).and_then(|&i| self.items.get(i))
     }
+    pub fn recount_sizes(&mut self) {
+        let mut total_bytes = 0u128;
+        self.known_sizes = 0;
+        self.estimated_sizes = 0;
+        for &i in &self.visible {
+            let item = &self.items[i];
+            if let Some(bytes) = item.size_bytes() {
+                total_bytes = total_bytes.saturating_add(bytes);
+                self.known_sizes += 1;
+                self.estimated_sizes += usize::from(item.data.kib.is_none());
+            }
+        }
+        // Avoid rounding every small scanned directory up to a separate KiB.
+        self.total_kib = u64::try_from(total_bytes.div_ceil(1024)).unwrap_or(u64::MAX);
+    }
     pub fn rebuild(&mut self) {
         self.visible.clear();
-        self.total_kib = 0;
-        self.known_sizes = 0;
         let q = self.query.to_lowercase();
         let terms: Vec<_> = q.split_whitespace().collect();
         for (i, item) in self.items.iter().enumerate() {
@@ -250,12 +292,9 @@ impl Catalog {
             {
                 continue;
             }
-            if let Some(v) = d.kib {
-                self.total_kib = self.total_kib.saturating_add(v);
-                self.known_sizes += 1;
-            }
             self.visible.push(i);
         }
+        self.recount_sizes();
         let asc = |o: Ordering| if self.descending { o.reverse() } else { o };
         self.visible.sort_unstable_by(|&x, &y| {
             let (a, b) = (&self.items[x], &self.items[y]);
@@ -272,11 +311,10 @@ impl Catalog {
                     .is_empty()
                     .cmp(&e.version.is_empty())
                     .then_with(|| asc(version_compare(&d.version, &e.version))),
-                Column::Size => d
-                    .kib
-                    .is_none()
-                    .cmp(&e.kib.is_none())
-                    .then_with(|| asc(d.kib.cmp(&e.kib))),
+                Column::Size => {
+                    let (a, b) = (a.size_bytes(), b.size_bytes());
+                    a.is_none().cmp(&b.is_none()).then_with(|| asc(a.cmp(&b)))
+                }
                 Column::Date => d
                     .date
                     .is_empty()
@@ -365,5 +403,69 @@ mod tests {
         assert_eq!(c.visible, [2, 1, 0]);
         assert_eq!(size(Some(1536)), "1.5 MB");
         assert_eq!(size(None), "—");
+    }
+
+    #[test]
+    fn scans_fill_only_missing_sizes_and_follow_the_filter() {
+        let mut c = sample();
+        let registered = c.items[0].data.clone();
+        let missing = c.items[1].data.clone();
+        c.items[0].set_estimate(1);
+        c.items[1].set_estimate(1536 * 1024);
+        assert_eq!(c.items[0].data, registered);
+        assert_eq!(c.items[1].data, missing);
+        assert_eq!(c.items[0].field(Column::Size), "2 MB");
+        assert_eq!(c.items[1].field(Column::Size), "≈1.5 MB");
+        c.set_sort(Column::Size);
+        assert_eq!(c.visible, [0, 1, 2]);
+        assert_eq!(
+            (c.total_kib, c.known_sizes, c.estimated_sizes),
+            (4608, 3, 1)
+        );
+        c.set_sort(Column::Size);
+        assert_eq!(c.visible, [2, 1, 0]);
+        c.scope = Scope::Personal;
+        c.rebuild();
+        assert_eq!(
+            (c.total_kib, c.known_sizes, c.estimated_sizes),
+            (2048, 1, 0)
+        );
+        c.replace(vec![Item::new(missing)]);
+        assert_eq!(c.items[0].field(Column::Size), "—");
+    }
+
+    #[test]
+    fn empty_and_small_directories_are_distinct_from_unknown_sizes() {
+        let mut c = Catalog::default();
+        c.replace(
+            ["Unknown", "Empty", "Larger", "Smaller"]
+                .map(|s| Item::new(fixture(s, "", "", None, true)))
+                .into(),
+        );
+        c.items[1].set_estimate(0);
+        c.items[2].set_estimate(600);
+        c.items[3].set_estimate(400);
+        c.set_sort(Column::Size);
+        assert_eq!(c.visible, [2, 3, 1, 0]);
+        assert_eq!((c.total_kib, c.known_sizes, c.estimated_sizes), (1, 3, 3));
+        assert_eq!(c.items[1].amount, "≈0 B");
+        assert_eq!(c.items[2].amount, "≈600 B");
+        assert_eq!(byte_size(1536), "1.5 KB");
+        c.set_sort(Column::Size);
+        assert_eq!(c.visible, [1, 3, 2, 0]);
+        c.query = "empty".into();
+        c.rebuild();
+        assert_eq!(size(Some(c.total_kib)), "0 B");
+        assert_eq!((c.known_sizes, c.estimated_sizes), (1, 1));
+    }
+
+    #[test]
+    fn total_saturates_and_large_sizes_keep_their_order() {
+        let mut c = sample();
+        c.items[0] = Item::new(fixture("Large", "", "", Some(u64::MAX), true));
+        c.items[1].set_estimate(u64::MAX);
+        c.set_sort(Column::Size);
+        assert_eq!(c.visible, [0, 1, 2]);
+        assert_eq!(c.total_kib, u64::MAX);
     }
 }

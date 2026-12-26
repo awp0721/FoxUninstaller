@@ -1,6 +1,14 @@
 //! Owned, resizable review window shared by batch, scan results and the recovery center.
 //! Checking a row is separate from focusing it. Enter on the list never confirms a change.
 use super::*;
+mod releases;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum View {
+    Review,
+    Recovery,
+    Releases,
+}
 const CLASS_NAME: *const u16 = w!("FoxUninstaller.Review.2");
 const ROWS: u32 = 301;
 const INFO: u32 = 302;
@@ -44,7 +52,7 @@ struct Dialog {
     hint: String,
     rows: Vec<Row>,
     primary: Option<String>,
-    allow_purge: bool,
+    view: View,
     scale: Cell<Scale>,
     fonts: RefCell<Fonts>,
     result: Cell<u32>,
@@ -66,7 +74,7 @@ impl Dialog {
         hint: &str,
         rows: Vec<Row>,
         primary: Option<&str>,
-        allow_purge: bool,
+        view: View,
     ) -> Result<Box<Self>, String> {
         let s = ui.scale.get();
         let hwnd = unsafe {
@@ -133,7 +141,7 @@ impl Dialog {
             hint: hint.into(),
             rows,
             primary: primary.map(str::to_owned),
-            allow_purge,
+            view,
             scale: Cell::new(s),
             fonts: RefCell::new(Fonts::new(s)),
             result: Cell::new(0),
@@ -162,7 +170,7 @@ impl Dialog {
                 _ => (
                     WC_BUTTONW,
                     BS_OWNERDRAW as u32,
-                    if primary.is_some() {
+                    if dialog.has_checks() {
                         "取消"
                     } else {
                         "关闭"
@@ -192,20 +200,25 @@ impl Dialog {
                 theme::controls(control)
             }
         }
-        show(dialog.get(PURGE), allow_purge);
+        show(dialog.get(PURGE), view == View::Recovery);
         show(dialog.get(ACCEPT), primary.is_some());
-        show(dialog.get(TOGGLE), primary.is_some());
+        show(dialog.get(TOGGLE), dialog.has_checks());
         let list = dialog.get(ROWS);
         unsafe {
             SetWindowSubclass(list, Some(list_proc), ROWS as usize, 0);
         }
         dialog.rescale(s);
         for row in &dialog.rows {
+            let detail = if view == View::Releases {
+                row.release_date()
+            } else {
+                &row.detail
+            };
             if send(
                 list,
                 LB_ADDSTRING,
                 0,
-                wide(&format!("{}  {}", row.title, row.detail)).as_ptr() as isize,
+                wide(&format!("{}  {detail}", row.title)).as_ptr() as isize,
             ) < 0
             {
                 return Err("无法显示完整清单，操作已取消。".into());
@@ -219,11 +232,19 @@ impl Dialog {
     fn get(&self, id: u32) -> HWND {
         unsafe { GetDlgItem(self.hwnd, id as i32) }
     }
+    fn has_checks(&self) -> bool {
+        self.view != View::Releases && self.primary.is_some()
+    }
     fn rescale(&self, s: Scale) {
         self.scale.set(s);
         let f = Fonts::new(s);
         send(self.get(ROWS), WM_SETFONT, f.body.handle() as usize, 0);
-        send(self.get(INFO), WM_SETFONT, f.regular.handle() as usize, 0);
+        let info = if self.view == View::Releases {
+            &f.body
+        } else {
+            &f.regular
+        };
+        send(self.get(INFO), WM_SETFONT, info.handle() as usize, 0);
         send(self.get(ROWS), LB_SETITEMHEIGHT, 0, s.px(57) as isize);
         self.fonts.replace(f);
         self.layout();
@@ -236,13 +257,17 @@ impl Dialog {
         let h = r.bottom;
         let x = w - p(22);
         let y = h - p(54);
-        let info_h = if h < p(460) { p(42) } else { p(61) };
-        let info_y = y - p(24) - info_h;
-        place(
-            self.get(ROWS),
-            rect(p(22), p(96), w - p(44), info_y - p(116)),
-        );
-        place(self.get(INFO), rect(p(30), info_y, w - p(60), info_h));
+        if self.view == View::Releases {
+            self.layout_releases(r);
+        } else {
+            let info_h = if h < p(460) { p(42) } else { p(61) };
+            let info_y = y - p(24) - info_h;
+            place(
+                self.get(ROWS),
+                rect(p(22), p(96), w - p(44), info_y - p(116)),
+            );
+            place(self.get(INFO), rect(p(30), info_y, w - p(60), info_h));
+        }
         place(self.get(TOGGLE), rect(p(17), y, p(181), p(35)));
         place(self.get(CANCEL), rect(x - p(85), y, p(85), p(35)));
         place(self.get(ACCEPT), rect(x - p(221), y, p(126), p(35)));
@@ -259,7 +284,7 @@ impl Dialog {
     fn toggle(&self, index: usize) {
         if let Some(row) = self.rows.get(index)
             && row.enabled
-            && self.primary.is_some()
+            && self.has_checks()
         {
             row.checked.set(!row.checked.get());
             self.update_buttons()
@@ -268,17 +293,41 @@ impl Dialog {
     fn update_detail(&self) {
         let i = send(self.get(ROWS), LB_GETCURSEL, 0, 0) as usize;
         if let Some(row) = self.rows.get(i) {
-            let value = row.detail.replace("\r\n", "\n").replace('\n', "\r\n");
+            let detail = if self.view == View::Releases {
+                row.release_notes()
+            } else {
+                &row.detail
+            };
+            let value = detail.replace("\r\n", "\n").replace('\n', "\r\n");
             unsafe {
                 SetWindowTextW(self.get(INFO), wide(&value).as_ptr());
             }
         }
+        if self.view == View::Releases {
+            send(self.get(INFO), EM_SETSEL, 0, 0);
+            send(self.get(INFO), EM_SCROLLCARET, 0, 0);
+            self.update_buttons();
+            invalidate(self.hwnd);
+        }
+    }
+    fn can_accept(&self) -> bool {
+        self.primary.is_some()
+            && if self.view == View::Releases {
+                // Navigation and activation are independent. Only the newest
+                // release is offered, even if an older row is highlighted.
+                send(self.get(ROWS), LB_GETCURSEL, 0, 0) == 0
+            } else {
+                !self.selected().is_empty()
+            }
     }
     fn update_buttons(&self) {
-        let n = self.selected().len();
+        let enabled = self.can_accept();
         for id in [ACCEPT, PURGE] {
             unsafe {
-                EnableWindow(self.get(id), (n > 0) as i32);
+                EnableWindow(
+                    self.get(id),
+                    (enabled && (id == ACCEPT || self.view == View::Recovery)) as i32,
+                );
             }
             invalidate(self.get(id));
         }
@@ -288,14 +337,10 @@ impl Dialog {
     fn command(&self, id: u32) {
         match id {
             CANCEL => self.result.set(CANCEL),
-            ACCEPT | PURGE
-                if self.primary.is_some()
-                    && (id != PURGE || self.allow_purge)
-                    && !self.selected().is_empty() =>
-            {
+            ACCEPT | PURGE if (id != PURGE || self.view == View::Recovery) && self.can_accept() => {
                 self.result.set(id)
             }
-            TOGGLE if self.primary.is_some() => {
+            TOGGLE if self.has_checks() => {
                 let value = self.rows.iter().any(|r| r.enabled && !r.checked.get());
                 for row in &self.rows {
                     row.checked.set(row.enabled && value)
@@ -333,6 +378,10 @@ impl Dialog {
                 DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
             );
         }
+        if self.view == View::Releases {
+            self.release_background(&c, &f, r);
+            return;
+        }
         let h = if r.bottom < p(460) { p(42) } else { p(61) };
         let y = r.bottom - p(78) - h;
         c.round(rect(p(21), p(95), w - p(42), y - p(114)), p(6), WHITE, LINE);
@@ -364,6 +413,10 @@ impl Dialog {
             };
             let highlight = d.itemState & ODS_SELECTED != 0;
             c.fill(r, if highlight { WARM } else { WHITE });
+            if self.view == View::Releases {
+                self.draw_release(&c, &f, row, r, d.itemState);
+                return;
+            }
             let x = if self.primary.is_none() { p(13) } else { p(43) };
             if self.primary.is_some() {
                 c.checkbox(
@@ -442,7 +495,7 @@ impl Dialog {
                     LINE,
                 ),
                 _ => (
-                    if self.primary.is_some() {
+                    if self.has_checks() {
                         "取消"
                     } else {
                         "关闭"
@@ -549,7 +602,7 @@ unsafe extern "system" fn list_proc(
             if !ptr.is_null() {
                 let dialog = &*ptr;
                 let gutter = (lp as i16 as i32) < dialog.scale.get().px(43);
-                if dialog.primary.is_some() && (gutter || msg == WM_LBUTTONDBLCLK) {
+                if dialog.has_checks() && (gutter || msg == WM_LBUTTONDBLCLK) {
                     let hit = send(h, LB_ITEMFROMPOINT, 0, lp);
                     if (hit >> 16) == 0 && (!gutter || msg == WM_LBUTTONDOWN) {
                         let index = (hit & 65535) as usize;
@@ -633,6 +686,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 }
 
 impl Ui {
+    pub(super) fn release_history(
+        &self,
+        title: &str,
+        hint: &str,
+        rows: Vec<Row>,
+        action: Option<&str>,
+    ) -> bool {
+        self.show_review(title, hint, rows, action, View::Releases)
+            .is_some()
+    }
+
     pub(super) fn review(
         &self,
         title: &str,
@@ -641,11 +705,22 @@ impl Ui {
         primary: Option<&str>,
         purge: bool,
     ) -> Option<Choice> {
+        let view = if purge { View::Recovery } else { View::Review };
+        self.show_review(title, hint, rows, primary, view)
+    }
+    fn show_review(
+        &self,
+        title: &str,
+        hint: &str,
+        rows: Vec<Row>,
+        primary: Option<&str>,
+        view: View,
+    ) -> Option<Choice> {
         if rows.is_empty() || self.confirming.replace(true) {
             return None;
         }
         self.actions();
-        let result = match Dialog::create(self, title, hint, rows, primary, purge) {
+        let result = match Dialog::create(self, title, hint, rows, primary, view) {
             Ok(d) => d.run(self.hwnd),
             Err(e) => {
                 native::notice(self.hwnd, "无法显示完整清单", &e, true);
@@ -662,6 +737,62 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::ui::tests::capture_window;
+
+    #[test]
+    fn kept_and_shared_rows_stay_out_of_all_actions() {
+        let ui = Ui::new().unwrap();
+        ui.choose_theme(Some(false));
+        ui.scale_controls(Scale(96));
+        let scan = cleanup::sample_scan();
+        assert!(ui.caution(&[]).is_empty());
+        let shared = &scan.shared[0].1;
+        let notice = ui.caution(std::slice::from_ref(shared));
+        assert!(notice.contains(&shared.path) && notice.contains("Harbor Calendar"));
+        ui.add_kept(scan.items[0].keep_path().into_iter());
+        assert!(ui.caution(&[]).contains("厂商卸载器"));
+        for mode in [
+            cleanup::Mode::Preview,
+            cleanup::Mode::After,
+            cleanup::Mode::Force,
+        ] {
+            let (rows, n) = ui.scan_rows(&scan, mode);
+            assert_eq!(n, 1);
+            assert_eq!(rows.len(), 3);
+            assert!(rows[0].title.contains("本次保留"));
+            assert!(rows[2].detail.contains("Harbor Calendar"));
+            let d = Dialog::create(
+                &ui,
+                "卸载预检   ·   3 项   ·   可选 1 项",
+                "勾选要保留的路径。仅影响卸载狐本次运行期间的隔离操作，厂商卸载器仍可能删除数据。请先备份重要文件。",
+                rows, Some("清理时保留"), View::Review,
+            ).unwrap();
+            d.toggle(0);
+            d.toggle(2);
+            assert!(d.selected().is_empty());
+            send(d.get(ROWS), LB_SETCURSEL, 2, 0);
+            d.update_detail();
+            if mode == cleanup::Mode::Preview {
+                capture_window(d.hwnd, IDS.into_iter().map(|id| d.get(id)), "preflight");
+            }
+            d.command(TOGGLE);
+            assert_eq!(d.selected(), [1]);
+        }
+        ui.add_kept(scan.items.iter().filter_map(cleanup::Candidate::keep_path));
+        assert_eq!(ui.keep.borrow().paths().len(), 2);
+        let (rows, n) = ui.scan_rows(&scan, cleanup::Mode::After);
+        assert_eq!(n, 0);
+        assert!(rows.iter().all(|r| !r.enabled));
+        ui.keep.replace(cleanup::KeepList::default());
+        let child = cleanup::test_folder(r"C:\Users\Example\AppData\Roaming\Harbor Mail\Profiles");
+        ui.add_kept(std::iter::once(child));
+        let (rows, n) = ui.scan_rows(&scan, cleanup::Mode::Force);
+        assert_eq!(n, 1);
+        assert!(!rows[0].enabled && rows[0].detail.contains(r"Harbor Mail\Profiles"));
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
     #[test]
     fn review_boxes_are_explicit_and_keyboard_cannot_confirm_by_accident() {
         let ui = Ui::new().unwrap();
@@ -696,7 +827,7 @@ mod tests {
             "不运行原卸载器。请先退出软件，勾选专属目录或卸载登记。仅隔离登记不会移除程序文件。",
             rows,
             Some("继续强制卸载"),
-            false,
+            View::Review,
         )
         .unwrap();
         assert_eq!(unsafe { IsWindowEnabled(d.get(ACCEPT)) }, 0);
@@ -740,7 +871,7 @@ mod tests {
             "隔离项仍占用原磁盘空间。恢复不会覆盖同名文件。永久清理后无法撤销。",
             rows,
             Some("恢复所选"),
-            true,
+            View::Recovery,
         )
         .unwrap();
         d.command(PURGE);
@@ -755,7 +886,15 @@ mod tests {
             Row::choice("已确认".into(), "fixture".into(), true),
             Row::info("只读".into(), "例外".into()),
         ];
-        let d = Dialog::create(&ui, "确认批量卸载", "测试", rows, Some("开始卸载"), false).unwrap();
+        let d = Dialog::create(
+            &ui,
+            "确认批量卸载",
+            "测试",
+            rows,
+            Some("开始卸载"),
+            View::Review,
+        )
+        .unwrap();
         d.toggle(1);
         assert_eq!(d.selected(), [0]);
         d.command(TOGGLE);

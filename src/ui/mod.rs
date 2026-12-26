@@ -1,10 +1,13 @@
 //! All window and list state belongs to the UI thread. Workers only post data to a channel.
 mod actions;
+mod keep;
 mod paint;
+mod preview;
 mod review;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod updates;
 
 use crate::{
     batch,
@@ -62,12 +65,21 @@ const THEME: u32 = 119;
 const FOLLOW: u32 = 125;
 const RESCAN: u32 = 126;
 const SELECT_ALL: u32 = 127;
+const PATHS: u32 = 128;
+const HIDE_PATHS: u32 = 129;
+const PATH_LIST: u32 = 130;
+const PATH_TEXT: u32 = 131;
+const KEEP_PATH: u32 = 132;
+const KEEP_LIST: u32 = 133;
+const CHECK_UPDATE: u32 = 134;
+const CHANGELOG: u32 = 135;
+const AUTO_UPDATE: u32 = 136;
 const FIRST_COL: u32 = 120;
 const LAST_COL: u32 = 124;
 const DATA_READY: u32 = WM_APP + 1;
-const BUTTONS: [u32; 19] = [
+const BUTTONS: [u32; 22] = [
     REFRESH, MENU, CLEAR, ALL, USER, MACHINE, FOLDER, UNINSTALL, 120, 121, 122, 123, 124, DETAILS,
-    SCAN, FORCE, RECOVER, THEME, SELECT_ALL,
+    SCAN, FORCE, RECOVER, THEME, SELECT_ALL, PATHS, HIDE_PATHS, KEEP_PATH,
 ];
 const CLASS: *const u16 = w!("FoxUninstaller.Window.1");
 
@@ -85,11 +97,14 @@ fn button_label(id: u32) -> &'static str {
         CLEAR => "清空搜索",
         ALL | USER | MACHINE => scope_label(id).1,
         DETAILS => "详情",
-        SCAN => "扫描残留",
+        SCAN => "卸载预检",
+        KEEP_PATH => "清理时保留",
         FORCE => "强制卸载",
         RECOVER => "恢复中心",
         THEME => "切换主题",
         SELECT_ALL => "全选或取消全选",
+        PATHS => "切换关联路径预览",
+        HIDE_PATHS => "收起关联路径",
         FOLDER => "打开目录",
         UNINSTALL => "卸载",
         FIRST_COL..=LAST_COL => LABELS[(id - FIRST_COL) as usize],
@@ -100,10 +115,14 @@ fn button_label(id: u32) -> &'static str {
 enum Event {
     Entries(u64, registry::Snapshot),
     Images(u64, Vec<(usize, native::Icon)>),
+    Paths(u64, Arc<cleanup::Preview>),
+    Estimate(u64, Option<cleanup::Estimate>),
+    WaitingForChildren,
     Finished(batch::Outcome),
     Matches(cleanup::Mode, cleanup::Scan),
     History(std::io::Result<(Vec<cleanup::Record>, usize)>),
     Applied(std::io::Result<cleanup::Report>),
+    Update(updates::Message),
 }
 
 struct Ui {
@@ -118,6 +137,9 @@ struct Ui {
     layout: Cell<Layout>,
     hot: Cell<u32>,
     model: RefCell<Catalog>,
+    sidebar: preview::Sidebar,
+    keep: RefCell<cleanup::KeepList>,
+    updates: updates::State,
     icons: RefCell<Vec<Option<native::Icon>>>,
     scanning: Cell<bool>,
     running: Cell<bool>,
@@ -127,6 +149,7 @@ struct Ui {
     preference: Cell<Option<bool>>,
     queue: RefCell<batch::Queue>,
     last_removed: RefCell<Vec<Entry>>,
+    last_catalog: RefCell<Arc<Vec<Entry>>>,
     status: RefCell<String>,
     generation: Arc<AtomicU64>,
     tx: Sender<Event>,
@@ -286,6 +309,9 @@ impl Ui {
             layout: Cell::default(),
             hot: Cell::default(),
             model: RefCell::default(),
+            sidebar: preview::Sidebar::default(),
+            keep: RefCell::default(),
+            updates: updates::State::default(),
             icons: RefCell::default(),
             scanning: Cell::default(),
             running: Cell::default(),
@@ -295,6 +321,7 @@ impl Ui {
             preference: Cell::default(),
             queue: RefCell::default(),
             last_removed: RefCell::default(),
+            last_catalog: RefCell::default(),
             status: RefCell::default(),
             generation: Arc::new(AtomicU64::new(0)),
             tx,
@@ -312,6 +339,7 @@ impl Ui {
         }
         send(edit, EM_SETLIMITTEXT, 256, 0);
         show(ui.button(CLEAR), false);
+        show(ui.button(KEEP_PATH), false);
         show(list, false);
         send(list, CCM_SETUNICODEFORMAT, 1, 0);
         let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
@@ -344,6 +372,7 @@ impl Ui {
         let fonts = Fonts::new(s);
         send(self.edit, WM_SETFONT, fonts.body.handle() as usize, 0);
         send(self.list, WM_SETFONT, fonts.body.handle() as usize, 0);
+        self.sidebar.set_fonts(&fonts);
         self.fonts.replace(fonts);
         let old = self.logo.replace(logo(s.px(42)));
         if !old.is_null() {
@@ -368,11 +397,17 @@ impl Ui {
             return;
         }
         let s = self.scale.get();
-        let l = Layout::new(s, r.right, r.bottom);
+        let l = Layout::new(s, r.right, r.bottom, self.sidebar.visible());
         self.layout.set(l);
         for (i, &hwnd) in self.buttons.iter().enumerate() {
+            if BUTTONS[i] == KEEP_PATH {
+                continue; // Positioned with the selected path in layout_paths.
+            }
             place(hwnd, l.buttons[i]);
-            if matches!(BUTTONS[i], DETAILS | FOLDER | RECOVER) {
+            if matches!(
+                BUTTONS[i],
+                DETAILS | FOLDER | RECOVER | HIDE_PATHS | FIRST_COL..=LAST_COL
+            ) {
                 show(hwnd, l.buttons[i].right > l.buttons[i].left);
             }
         }
@@ -396,9 +431,10 @@ impl Ui {
                 self.list,
                 LVM_SETCOLUMNWIDTH,
                 i,
-                (l.columns[i + 1] - l.columns[i]).max(1) as isize,
+                (l.columns[i + 1] - l.columns[i]).max(0) as isize,
             );
         }
+        self.layout_paths();
         invalidate(self.hwnd);
         invalidate(self.list);
     }
@@ -565,9 +601,10 @@ impl Ui {
                 }
                 send(self.edit, EM_SETSEL, 0, -1);
             }
-            VK_A if focus == self.edit && ctrl => {
-                send(self.edit, EM_SETSEL, 0, -1);
+            VK_A if ctrl && (focus == self.edit || focus == self.sidebar.text.get()) => {
+                send(focus, EM_SETSEL, 0, -1);
             }
+            VK_I if ctrl => self.handle_command(PATHS),
             VK_A if focus == self.list && ctrl => self.select_all(false),
             VK_SPACE if focus == self.list => {
                 let row = send(
@@ -841,6 +878,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_ERASEBKGND => 1,
             WM_CTLCOLOREDIT => theme::field(wp as HDC, WHITE),
+            WM_CTLCOLORSTATIC if lp as HWND == ui.sidebar.text.get() => {
+                theme::field(wp as HDC, PALE)
+            }
+            WM_CTLCOLORLISTBOX if lp as HWND == ui.sidebar.list.get() => {
+                theme::field(wp as HDC, WHITE)
+            }
             WM_SETTINGCHANGE if ui.preference.get().is_none() => {
                 ui.apply_theme();
                 0
@@ -872,6 +915,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if draw.CtlType == ODT_BUTTON {
                     ui.draw_button(draw);
                     1
+                } else if draw.CtlID == PATH_LIST {
+                    ui.draw_path(draw);
+                    1
                 } else {
                     0
                 }
@@ -886,6 +932,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         EN_KILLFOCUS | EN_SETFOCUS => invalidate(hwnd),
                         _ => {}
                     }
+                } else if id == PATH_LIST && notification == LBN_SELCHANGE {
+                    ui.path_selected();
                 } else if notification == BN_CLICKED {
                     ui.handle_command(id);
                 }
@@ -904,12 +952,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 ui.refresh();
                 0
             }
+            WM_TIMER if wp == preview::TIMER => {
+                ui.start_preview();
+                0
+            }
+            WM_TIMER if wp == updates::TIMER => {
+                KillTimer(hwnd, updates::TIMER);
+                ui.background_update();
+                0
+            }
             WM_CLOSE if ui.applying.get() || ui.confirming.get() => 0,
             WM_CLOSE if ui.running.get() && ui.queue.borrow().can_stop() => {
                 ui.stop_queue();
                 0
             }
             WM_DESTROY => {
+                ui.sidebar.cancel(hwnd);
                 ui.generation.fetch_add(1, Ordering::Relaxed);
                 CURRENT.with(|slot| {
                     slot.borrow_mut().take();

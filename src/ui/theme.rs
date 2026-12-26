@@ -5,10 +5,10 @@ use windows_sys::Win32::{Graphics::Dwm::*, System::Registry::*};
 thread_local! {
     static DARK:Cell<bool>=const{Cell::new(false)};
 }
-const APP: *const u16 = w!("Software\\FoxUninstaller");
+pub(super) const APP: *const u16 = w!("Software\\FoxUninstaller");
 const VALUE: *const u16 = w!("DarkMode");
 
-fn number(key: *const u16, value: *const u16) -> Option<u32> {
+pub(super) fn number(key: *const u16, value: *const u16) -> Option<u32> {
     let mut n = 0u32;
     let mut bytes = 4;
     let status = unsafe {
@@ -118,6 +118,7 @@ impl Ui {
         title(self.hwnd);
         controls(self.list);
         controls(self.edit);
+        self.sidebar.theme();
         let cue = if dark() {
             w!("")
         } else {

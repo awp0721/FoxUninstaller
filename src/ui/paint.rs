@@ -210,6 +210,13 @@ impl Canvas {
             }
         }
     }
+    pub fn folder(&self, x: i32, y: i32, s: Scale, ink: u32, bg: u32) {
+        let p = |n| s.px(n);
+        self.round(rect(x, y, p(7), p(6)), p(2), bg, ink);
+        self.round(rect(x, y + p(2), p(15), p(11)), p(3), bg, ink);
+        self.fill(rect(x + 1, y + p(2), p(7) - 2, 1), bg);
+        self.fill(rect(x, y + p(5), p(15), 1), ink);
+    }
     pub fn focus(&self, area: RECT) {
         unsafe {
             DrawFocusRect(self.dc, &area);
@@ -228,12 +235,13 @@ impl Drop for Canvas {
 pub struct Layout {
     pub search: RECT,
     pub list: RECT,
+    pub panel: RECT,
     pub status: RECT,
     pub buttons: [RECT; BUTTONS.len()],
     pub columns: [i32; 6],
 }
 impl Layout {
-    pub fn new(s: Scale, w: i32, h: i32) -> Self {
+    pub fn new(s: Scale, w: i32, h: i32, preview: bool) -> Self {
         let px = |n| s.px(n);
         let mut b = [RECT::default(); BUTTONS.len()];
         let x = w - px(20);
@@ -266,19 +274,46 @@ impl Layout {
         b[7] = rect(x - px(122), px(83), px(122), px(34));
         b[15] = rect(x - px(234), px(83), px(104), px(34));
         b[14] = rect(x - px(346), px(83), px(104), px(34));
-        if w >= px(776) {
+        let mut left = b[14].left;
+        if w >= px(798) {
             b[13] = rect(x - px(431), px(83), px(77), px(34));
+            left = b[13].left;
         }
-        if !compact {
+        if w >= px(920) {
             b[6] = rect(x - px(543), px(83), px(104), px(34));
+            left = b[6].left;
         }
+        let toggle = if left - px(112) >= px(302) {
+            px(104)
+        } else {
+            px(36)
+        };
+        b[19] = rect(left - px(8) - toggle, px(83), toggle, px(34));
         let status = rect(0, h - px(37), w, px(37));
-        let list = rect(0, px(165), w, (status.top - px(165)).max(1));
-        let last = w - px(17);
-        let date = (w * 14 / 100).clamp(px(102), px(160));
-        let amount = (w * 11 / 100).clamp(px(92), px(155));
-        let ver = (w * 16 / 100).clamp(px(105), px(240));
-        let publisher = w * 21 / 100;
+        let panel_width = if preview {
+            (w * 31 / 100).clamp(px(276), px(368))
+        } else {
+            0
+        };
+        let body = w - panel_width;
+        let panel = rect(body, px(129), panel_width, (status.top - px(129)).max(0));
+        if preview {
+            b[20] = rect(w - px(39), px(131), px(32), px(31));
+        }
+        let list = rect(0, px(165), body, (status.top - px(165)).max(1));
+        let last = body - px(17);
+        let date = if body >= px(678) {
+            (body * 14 / 100).clamp(px(102), px(160))
+        } else {
+            0
+        };
+        let amount = (body * 11 / 100).clamp(px(106), px(155));
+        let ver = if body >= px(551) {
+            (body * 16 / 100).clamp(px(100), px(240))
+        } else {
+            0
+        };
+        let publisher = (body * 21 / 100).max(px(106));
         let columns = [
             0,
             last - date - amount - ver - publisher,
@@ -300,6 +335,7 @@ impl Layout {
         Self {
             search,
             list,
+            panel,
             status,
             buttons: b,
             columns,
@@ -408,6 +444,9 @@ impl Ui {
                 DT_CENTER,
             );
         }
+        if self.sidebar.visible() {
+            self.draw_preview(&c, f);
+        }
         c.fill(l.status, PALE);
         c.fill(rect(0, l.status.top, w, 1), LINE);
         let selected = self.selection_count();
@@ -415,6 +454,13 @@ impl Ui {
             format!(
                 "已选 {selected} 个应用     ·     列表共 {} 个应用",
                 model.visible.len()
+            )
+        } else if model.estimated_sizes > 0 {
+            format!(
+                "{} 个应用   ·   已知大小 {}（含 {} 项估算）",
+                model.visible.len(),
+                catalog::size(Some(model.total_kib)),
+                model.estimated_sizes
             )
         } else if model.known_sizes > 0 {
             format!(
@@ -475,12 +521,76 @@ impl Ui {
         };
         c.fill(r, WHITE);
         match id {
+            KEEP_PATH => {
+                let (label, kept, _) = self.keep_button_state();
+                let (bg, ink) = if !active {
+                    (PALE, MUTED)
+                } else if kept || hover {
+                    (WARM, ACCENT)
+                } else {
+                    (WHITE, SOFT)
+                };
+                c.fill(r, PALE);
+                c.round(
+                    r,
+                    px(9),
+                    bg,
+                    if active {
+                        if kept || hover { ACCENT } else { rgb(0xd6dae1) }
+                    } else {
+                        PALE
+                    },
+                );
+                c.text(label, r, &f.small, ink, DT_CENTER);
+            }
+            PATHS => {
+                let open = self.sidebar.visible();
+                let (bg, stroke, ink) = if open {
+                    (WARM, WARM, ACCENT)
+                } else {
+                    (
+                        if hover { PALE } else { WHITE },
+                        if active { rgb(0xd6dae1) } else { LINE },
+                        fg,
+                    )
+                };
+                c.round(r, px(13), bg, stroke);
+                let x = if w > px(60) { px(14) } else { (w - px(15)) / 2 };
+                let y = (h - px(14)) / 2;
+                c.round(rect(x, y, px(16), px(14)), px(3), bg, ink);
+                c.fill(rect(x + px(10), y, 1, px(14)), ink);
+                if open {
+                    c.fill(rect(x + px(10), y + 1, px(5), px(14) - 2), ink);
+                }
+                if w > px(60) {
+                    c.text(
+                        "路径预览",
+                        rect(x + px(23), 0, w - x - px(23), h),
+                        &f.regular,
+                        ink,
+                        DT_LEFT,
+                    );
+                }
+            }
+            HIDE_PATHS => {
+                c.fill(r, PALE);
+                if hover {
+                    c.round(inset(r, px(2), px(2)), px(8), LINE, LINE);
+                }
+                c.text(
+                    "\u{e711}",
+                    r,
+                    &f.mini,
+                    if hover { TEXT } else { MUTED },
+                    DT_CENTER,
+                );
+            }
             REFRESH | DETAILS | FOLDER | UNINSTALL | SCAN | FORCE | RECOVER => {
                 let (icon, title) = match id {
                     DETAILS => ("\u{e946}", "详情"),
                     REFRESH => ("\u{e72c}", "刷新"),
-                    FOLDER => ("\u{e8b7}", "打开目录"),
-                    SCAN => ("\u{e721}", "扫描残留"),
+                    FOLDER => ("", "打开目录"),
+                    SCAN => ("\u{e721}", "卸载预检"),
                     FORCE => ("\u{e7ba}", "强制卸载"),
                     RECOVER => ("\u{e777}", "恢复中心"),
                     _ if self.running.get() && self.queue.borrow().can_stop() => {
@@ -518,7 +628,11 @@ impl Ui {
                 let font = if id == UNINSTALL { &f.bold } else { &f.regular };
                 let tw = c.width(title, font);
                 let x = (w - tw - px(22)) / 2;
-                c.text(icon, rect(x, 0, px(16), h), &f.mini, ink, DT_CENTER);
+                if id == FOLDER {
+                    c.folder(x, (h - px(13)) / 2, s, ink, bg);
+                } else {
+                    c.text(icon, rect(x, 0, px(16), h), &f.mini, ink, DT_CENTER);
+                }
                 c.text(
                     title,
                     rect(x + px(22), 0, tw + px(4), h),
@@ -543,6 +657,9 @@ impl Ui {
                     fg,
                     DT_CENTER,
                 );
+                if id == MENU && self.updates.has_update() {
+                    c.round(rect(w - px(11), px(4), px(7), px(7)), px(7), ACCENT, ACCENT);
+                }
             }
             ALL | USER | MACHINE => {
                 let (scope, title) = scope_label(id);
@@ -709,6 +826,9 @@ impl Ui {
             );
         }
         for (i, col) in COLUMNS.iter().enumerate() {
+            if l.columns[i + 1] == l.columns[i] {
+                continue;
+            }
             let left = if i == 0 {
                 px(84)
             } else {

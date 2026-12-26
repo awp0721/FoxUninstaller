@@ -8,6 +8,41 @@ use std::{
 };
 use windows_sys::Win32::System::Registry::*;
 
+// Display-only fixtures for exercising the native selection and review controls.
+pub(crate) fn sample_scan() -> Scan {
+    let entry = fixture("Harbor Mail", "", "", None, true);
+    let items = [
+        Target::Folder(r"C:\Users\Example\AppData\Roaming\Harbor Mail".into()),
+        Target::Key(KeyPath {
+            user: true,
+            view: KEY_WOW64_64KEY,
+            path: r"Software\Harbor Mail".into(),
+            registration: false,
+        }),
+    ]
+    .into_iter()
+    .map(|target| Candidate {
+        entry: entry.clone(),
+        target,
+        stamp: Stamp {
+            identity: String::new(),
+            revision: 0,
+        },
+    })
+    .collect();
+    Scan {
+        items,
+        shared: vec![(
+            entry.name,
+            SharedPath {
+                path: r"C:\Program Files\Harbor Mail".into(),
+                reason: "「Harbor Calendar」登记在子目录中".into(),
+            },
+        )],
+        skipped: 0,
+    }
+}
+
 struct Temp {
     root: PathBuf,
     name: String,
@@ -290,23 +325,47 @@ fn force_and_recovery_against_synthetic_uninstall_registration() {
     );
     let _child = TestKey::create(format!(r"Software\{}\Sub", app.name), &[]);
     assert!(registry::unchanged(&app));
-    let preview = discover(std::slice::from_ref(&app), Mode::Preview, &temp.roots);
+    let preview = discover(std::slice::from_ref(&app), Mode::Preview, &temp.roots, &[]);
     assert_eq!(preview.items.len(), 2);
-    assert!(isolate(preview.items, Mode::Preview).is_err());
+    assert!(isolate(preview.items, Mode::Preview, &KeepList::default(), &[]).is_err());
     assert!(
-        discover(std::slice::from_ref(&app), Mode::After, &temp.roots)
+        discover(std::slice::from_ref(&app), Mode::After, &temp.roots, &[])
             .items
             .is_empty()
     );
-    let scan = discover(std::slice::from_ref(&app), Mode::Force, &temp.roots);
+    let scan = discover(std::slice::from_ref(&app), Mode::Force, &temp.roots, &[]);
     assert_eq!(scan.items.len(), 3);
     let v = temp.vault();
+    // Even an outdated selection submitted directly to the write boundary cannot
+    // rename a kept directory, its preferences, or hide the registration on failure.
+    let mut keep = KeepList::default();
+    for candidate in &scan.items {
+        if let Some(path) = candidate.keep_path() {
+            keep.add(path);
+        }
+    }
+    assert_eq!(keep.paths().len(), 2);
+    let kept = isolate_in(
+        scan.items.clone(),
+        Mode::Force,
+        std::slice::from_ref(&app),
+        &temp.roots,
+        &v,
+        &keep,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(kept.successes, 0);
+    assert!(registry::unchanged(&app) && temp.folder().exists());
+    assert!(v.list(&temp.roots).unwrap().0.is_empty());
     let report = isolate_in(
         scan.items,
         Mode::Force,
         std::slice::from_ref(&app),
         &temp.roots,
         &v,
+        &KeepList::default(),
+        &[],
     )
     .unwrap();
     assert_eq!(report.successes, 3, "{:?}", report.rows);
@@ -320,14 +379,67 @@ fn force_and_recovery_against_synthetic_uninstall_registration() {
     assert!(registry::unchanged(&app));
     assert!(temp.folder().is_dir());
     drop(_reg);
-    let scan = discover(std::slice::from_ref(&app), Mode::After, &temp.roots);
+    let scan = discover(std::slice::from_ref(&app), Mode::After, &temp.roots, &[]);
     assert_eq!(scan.items.len(), 2);
-    let r = isolate_in(scan.items, Mode::After, &[app], &temp.roots, &v).unwrap();
+    let kept = isolate_in(
+        scan.items.clone(),
+        Mode::After,
+        std::slice::from_ref(&app),
+        &temp.roots,
+        &v,
+        &keep,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(kept.successes, 0);
+    assert!(temp.folder().exists() && v.list(&temp.roots).unwrap().0.is_empty());
+    let r = isolate_in(
+        scan.items,
+        Mode::After,
+        &[app],
+        &temp.roots,
+        &v,
+        &KeepList::default(),
+        &[],
+    )
+    .unwrap();
     assert_eq!(r.successes, 2, "{:?}", r.rows);
     for r in v.list(&temp.roots).unwrap().0 {
         r.finish(&v, &temp.roots, true).unwrap()
     }
     assert!(v.list(&temp.roots).unwrap().0.is_empty());
+}
+
+#[test]
+fn shared_directory_stays_excluded_after_both_registrations_disappear() {
+    let temp = Temp::new();
+    let stale = temp.data();
+    let app = temp.app();
+    let mut other = app.clone();
+    other.name.push_str(" Plugin");
+    other.source.key = other.name.clone();
+    other.location = Some(temp.folder().join("Plugin"));
+    let before = [app, other];
+    assert!(before.iter().all(|e| registry::absent(&e.source)));
+    // Recovery after a batch, then a rescan of just one removed entry.
+    for removed in [&before[..], &before[..1]] {
+        let scan = discover(removed, Mode::After, &temp.roots, &before);
+        assert!(scan.items.is_empty());
+        assert!(scan.shared[0].1.reason.contains("Plugin"));
+    }
+    let vault = temp.vault();
+    let result = isolate_in(
+        vec![stale],
+        Mode::After,
+        &before[..1],
+        &temp.roots,
+        &vault,
+        &KeepList::default(),
+        &before,
+    )
+    .unwrap();
+    assert_eq!(result.successes, 0);
+    assert!(temp.folder().exists() && vault.list(&temp.roots).unwrap().0.is_empty());
 }
 
 // Optional read-only integration check. Output is aggregate only: no application names or paths.
@@ -377,7 +489,7 @@ fn desktop_scan_coverage() {
         "InstallLocation coverage (declared, present, permitted path, name match, nonshared, accessible): {counts:?}"
     );
     let started = std::time::Instant::now();
-    let scan = scan(&entries, Mode::Preview);
+    let scan = scan(&entries, Mode::Preview, &entries);
     let apps: HashSet<_> = scan.items.iter().map(|c| c.entry.source.clone()).collect();
     let folders = scan
         .items
@@ -386,11 +498,12 @@ fn desktop_scan_coverage() {
         .count();
     assert!(scan.items.iter().all(|c| !c.target.registration()));
     println!(
-        "Desktop scan: {} visible, {} with candidates, {} directories, {} registry keys, {} skipped. Duration {:?}.",
+        "Desktop scan: {} visible, {} with candidates, {} directories, {} registry keys, {} shared, {} skipped. Duration {:?}.",
         entries.len(),
         apps.len(),
         folders,
         scan.items.len() - folders,
+        scan.shared.len(),
         scan.skipped,
         started.elapsed()
     );
@@ -412,7 +525,7 @@ fn a_locked_or_replaced_folder_keeps_the_uninstall_registration() {
     );
     let vault = temp.vault();
     let selected = std::slice::from_ref(&app);
-    let scan = discover(selected, Mode::Force, &temp.roots);
+    let scan = discover(selected, Mode::Force, &temp.roots, &[]);
     assert_eq!(scan.items.len(), 2);
     let lock = fs::File::options()
         .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
@@ -426,6 +539,8 @@ fn a_locked_or_replaced_folder_keeps_the_uninstall_registration() {
         selected,
         &temp.roots,
         &vault,
+        &KeepList::default(),
+        &[],
     )
     .unwrap();
     if locked.successes != 0 {
@@ -439,7 +554,16 @@ fn a_locked_or_replaced_folder_keeps_the_uninstall_registration() {
     drop(lock);
     fs::rename(temp.folder(), temp.root.join("moved")).unwrap();
     fs::create_dir(temp.folder()).unwrap();
-    let changed = isolate_in(scan.items, Mode::Force, selected, &temp.roots, &vault).unwrap();
+    let changed = isolate_in(
+        scan.items,
+        Mode::Force,
+        selected,
+        &temp.roots,
+        &vault,
+        &KeepList::default(),
+        &[],
+    )
+    .unwrap();
     assert_eq!(changed.successes, 0);
     assert!(registry::unchanged(&app));
     assert!(temp.folder().is_dir());
@@ -458,7 +582,7 @@ fn registry_restore_refuses_a_new_installation_with_the_same_name() {
             ("InstallLocation", temp.folder().display().to_string()),
         ],
     );
-    let scan = discover(std::slice::from_ref(&app), Mode::Force, &temp.roots);
+    let scan = discover(std::slice::from_ref(&app), Mode::Force, &temp.roots, &[]);
     assert_eq!(scan.items.len(), 1);
     let v = temp.vault();
     let r = Record::isolate(&scan.items[0], &v, &temp.roots).unwrap();
@@ -540,6 +664,8 @@ fn refuse_linked_candidates_and_never_purge_through_a_directory_link() {
     fs::remove_dir(&link).unwrap();
     let _ = temp.data();
     make_link(&link.join("subdir").join("nested-link"));
+    let size = estimate::measure(&link, &files::inspect(&link).unwrap(), &|| false).unwrap();
+    assert_eq!((size.bytes, size.complete), (6, false));
     let target = Target::Folder(link);
     let c = Candidate {
         entry: app,

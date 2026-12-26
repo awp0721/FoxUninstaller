@@ -1,0 +1,212 @@
+use super::*;
+use crate::ui::tests::{capture, examples};
+use std::time::{Duration, Instant};
+
+fn sample_paths() -> Arc<cleanup::Preview> {
+    let scan = cleanup::sample_scan();
+    let mut p = cleanup::Preview::default();
+    p.install_index = Some(0);
+    p.paths = vec![
+        cleanup::PreviewPath {
+            label: "安装目录",
+            path: r"C:\Program Files\Harbor Mail".into(),
+            reason: "与登记的安装位置一致".into(),
+            policy: cleanup::PathPolicy::CanKeep(cleanup::test_folder(
+                r"C:\Program Files\Harbor Mail",
+            )),
+        },
+        cleanup::PreviewPath {
+            label: "关联目录",
+            path: r"C:\Users\Example\AppData\Roaming\Harbor Mail".into(),
+            reason: "软件名匹配，需核对内容".into(),
+            policy: cleanup::PathPolicy::CanKeep(scan.items[0].keep_path().unwrap()),
+        },
+        cleanup::PreviewPath {
+            label: "软件设置",
+            path: r"HKCU\Software\Harbor Mail  [64 位]".into(),
+            reason: "软件名匹配，可能含个人设置".into(),
+            policy: cleanup::PathPolicy::CanKeep(scan.items[1].keep_path().unwrap()),
+        },
+    ];
+    Arc::new(p)
+}
+
+#[test]
+fn lazy_worker_and_latest_selection_only() {
+    let ui = Ui::new().unwrap();
+    let (one, _one_key) = cleanup::fake_uninstaller(false);
+    let (two, _two_key) = cleanup::fake_uninstaller(false);
+    let items = [one, two].map(catalog::Item::new);
+    ui.update_model(|m| m.replace(items.into()), false);
+    let side = &ui.sidebar;
+    assert!(!side.visible() && !side.scheduled.get());
+    assert!(side.worker.borrow().is_none() && side.entries.borrow().is_none());
+    assert!(side.list.get().is_null());
+    ui.select(Some(0));
+    let old = side.version.load(Ordering::Relaxed);
+    assert!(side.scheduled.get() && side.worker.borrow().is_none());
+    ui.select(Some(1));
+    ui.receive_paths(old, sample_paths());
+    ui.receive_estimate(
+        old,
+        Some(cleanup::Estimate {
+            bytes: 42,
+            complete: true,
+        }),
+    );
+    assert!(side.paths.borrow().is_none());
+    assert_eq!(ui.model.borrow().estimated_sizes, 0);
+    // Pump the actual timer, background worker and window notification.
+    let start = Instant::now();
+    while side.paths.borrow().is_none() {
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, ui.hwnd, 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(side.worker.borrow().is_some());
+    assert!(!side.paths.borrow().as_ref().unwrap().stale);
+    assert!(side.paths.borrow().as_ref().unwrap().paths.is_empty());
+    ui.toggle(0);
+    assert!(!side.visible());
+    ui.select(Some(1));
+    assert!(
+        !side.scheduled.get(),
+        "cached selection must avoid another scan"
+    );
+    ui.refresh();
+    assert!(!side.visible() && !side.scheduled.get());
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}
+
+#[test]
+fn shared_paths_explain_the_block_and_disable_keep() {
+    let ui = Ui::new().unwrap();
+    ui.choose_theme(Some(false));
+    ui.scale_controls(Scale(96));
+    place(ui.hwnd, rect(0, 0, 1050, 720));
+    ui.update_model(|m| m.replace(examples()), false);
+    ui.select(Some(7));
+    ui.sidebar.cancel(ui.hwnd);
+    let scan = cleanup::sample_scan();
+    let shared = &scan.shared[0].1;
+    let mut data = cleanup::Preview::default();
+    data.paths = sample_paths().paths.clone();
+    data.paths[0] = cleanup::PreviewPath {
+        label: "路径重叠",
+        path: shared.path.clone(),
+        reason: shared.reason.clone(),
+        policy: cleanup::PathPolicy::Shared,
+    };
+    ui.receive_paths(ui.sidebar.version.load(Ordering::Relaxed), Arc::new(data));
+    assert_eq!(ui.keep_button_state(), ("自动跳过", false, false));
+    assert_eq!(unsafe { IsWindowEnabled(ui.button(KEEP_PATH)) }, 0);
+    ui.handle_command(KEEP_PATH);
+    assert!(ui.keep.borrow().paths().is_empty());
+    ui.add_kept(scan.items[0].keep_path().into_iter());
+    capture(&ui, "sidebar-shared");
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}
+
+#[test]
+fn complete_partial_and_stale_sizes_preserve_selection_and_registration() {
+    let ui = Ui::new().unwrap();
+    ui.choose_theme(Some(false));
+    ui.scale_controls(Scale(96));
+    place(ui.hwnd, rect(0, 0, 1050, 720));
+    ui.status.replace("已刷新  16:42".into());
+    ui.update_model(|m| m.replace(examples()), false);
+    ui.select(Some(7));
+    let entry = ui.entry().unwrap();
+    assert_eq!(entry.name, "Harbor Mail");
+    let side = &ui.sidebar;
+    side.cancel(ui.hwnd);
+    let id = side.version.load(Ordering::Relaxed);
+    let paths = sample_paths();
+    ui.receive_paths(id, paths.clone());
+    assert_eq!(send(side.list.get(), LB_GETCOUNT, 0, 0), 3);
+    assert_eq!(
+        unsafe { GetWindowTextLengthW(side.text.get()) } as usize,
+        paths.paths[0].path.len()
+    );
+    ui.receive_estimate(
+        id,
+        Some(cleanup::Estimate {
+            bytes: 14_041_088,
+            complete: false,
+        }),
+    );
+    assert_eq!(ui.model.borrow().items[7].amount, "—");
+    assert_eq!(ui.model.borrow().estimated_sizes, 0);
+    capture(&ui, "sidebar-partial");
+    ui.handle_command(HIDE_PATHS);
+    assert!(!side.visible());
+    ui.receive_estimate(
+        id,
+        Some(cleanup::Estimate {
+            bytes: 1,
+            complete: true,
+        }),
+    );
+    assert_eq!(ui.model.borrow().estimated_sizes, 0);
+    ui.handle_command(PATHS);
+    assert!(side.visible() && !side.scheduled.get());
+    let id = side.version.load(Ordering::Relaxed);
+    ui.receive_estimate(
+        id,
+        Some(cleanup::Estimate {
+            bytes: 182_452_224,
+            complete: true,
+        }),
+    );
+    assert_eq!(ui.model.borrow().items[7].amount, "≈174 MB");
+    assert_eq!(ui.model.borrow().estimated_sizes, 1);
+    assert_eq!(ui.entry().unwrap(), entry);
+    capture(&ui, "sidebar");
+    ui.choose_theme(Some(true));
+    send(side.list.get(), LB_SETCURSEL, 1, 0);
+    ui.path_selected();
+    assert_eq!(
+        unsafe { GetWindowTextLengthW(side.text.get()) } as usize,
+        paths.paths[1].path.len()
+    );
+    ui.handle_command(KEEP_PATH);
+    assert_eq!(ui.keep.borrow().paths().len(), 1);
+    assert_eq!(ui.keep_button_state(), ("取消保留", true, true));
+    capture(&ui, "sidebar-dark");
+    ui.handle_command(HIDE_PATHS);
+    ui.handle_command(KEEP_PATH);
+    assert_eq!(ui.keep.borrow().paths().len(), 1);
+    ui.handle_command(PATHS);
+    send(side.list.get(), LB_SETCURSEL, 1, 0);
+    ui.path_selected();
+    assert_eq!(ui.keep_button_state(), ("取消保留", true, true));
+    ui.handle_command(KEEP_PATH);
+    assert!(ui.keep.borrow().paths().is_empty());
+    assert_eq!(ui.keep_button_state(), ("清理时保留", false, true));
+    ui.handle_command(FIRST_COL + 3);
+    assert_eq!(ui.entry().unwrap(), entry);
+    assert_eq!(side.index.get(), Some(7));
+    place(ui.hwnd, rect(0, 0, 748, 420));
+    ui.relayout();
+    capture(&ui, "sidebar-small");
+    assert!(ui.layout.get().columns[1] >= 190);
+    ui.scale_controls(Scale(144));
+    place(ui.hwnd, rect(0, 0, 1510, 990));
+    ui.relayout();
+    capture(&ui, "sidebar-dpi");
+    ui.select(None);
+    assert!(!side.visible());
+    assert_eq!(ui.layout.get().list.right, client(ui.hwnd).right);
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}

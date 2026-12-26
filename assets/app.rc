@@ -3,8 +3,8 @@
 1 24 "assets/app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,2,1,0
-PRODUCTVERSION 0,2,1,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BLOCK "080404B0"
     BEGIN
       VALUE "FileDescription", "Fox Uninstaller - 卸载狐"
-      VALUE "FileVersion", "0.2.1"
+      VALUE "FileVersion", "0.3.0"
       VALUE "InternalName", "FoxUninstaller"
       VALUE "OriginalFilename", "FoxUninstaller.exe"
       VALUE "ProductName", "Fox Uninstaller"
-      VALUE "ProductVersion", "0.2.1"
+      VALUE "ProductVersion", "0.3.0"
     END
   END
   BLOCK "VarFileInfo"

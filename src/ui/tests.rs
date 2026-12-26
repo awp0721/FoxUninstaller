@@ -3,7 +3,7 @@ use super::*;
 use crate::catalog::{Item, fixture};
 use std::time::{Duration, Instant};
 
-fn examples() -> Vec<Item> {
+pub(super) fn examples() -> Vec<Item> {
     let rows = [
         ("Atlas Studio", "Atlas Software", "4.2.9", 873_520),
         ("Aurora PDF 阅读器", "Aurora Tools", "8.4.1", 65_536),
@@ -51,10 +51,19 @@ fn examples() -> Vec<Item> {
         .collect()
 }
 
-fn capture(ui: &Ui, tag: &str) {
+pub(super) fn capture(ui: &Ui, tag: &str) {
     capture_window(
         ui.hwnd,
-        ui.buttons.iter().copied().chain([ui.edit, ui.list]),
+        ui.buttons
+            .iter()
+            .copied()
+            .chain([
+                ui.edit,
+                ui.list,
+                ui.sidebar.list.get(),
+                ui.sidebar.text.get(),
+            ])
+            .filter(|h| !h.is_null()),
         tag,
     )
 }
@@ -218,7 +227,11 @@ fn window_filter_sort_selection_and_resize() {
     place(ui.hwnd, rect(0, 0, 1490, 990));
     ui.relayout();
     capture(&ui, "dpi150");
-    assert!(ui.layout.get().columns.windows(2).all(|w| w[1] > w[0]));
+    let columns = ui.layout.get().columns;
+    assert!(columns.windows(2).all(|w| w[1] >= w[0]));
+    assert!(columns[1] > 0 && columns[4] > columns[3]);
+    let wide = Layout::new(Scale(144), 1800, 1080, true);
+    assert!(wide.columns.windows(2).all(|w| w[1] > w[0]));
     unsafe {
         DestroyWindow(ui.hwnd);
     }
@@ -279,6 +292,10 @@ fn batch_round_trip_only_with_our_test_binary() {
     let (one, first) = cleanup::fake_uninstaller(false);
     let (two, second) = cleanup::fake_uninstaller(false);
     let selected = vec![one, two];
+    ui.update_model(
+        |m| m.replace(selected.iter().cloned().map(catalog::Item::new).collect()),
+        false,
+    );
     ui.queue.replace(batch::Queue::new(selected.clone()));
     ui.running.set(true);
     ui.next_uninstall();
@@ -292,6 +309,8 @@ fn batch_round_trip_only_with_our_test_binary() {
     drop(second);
     until(&ui, || !ui.running.get() && !ui.scanning.get());
     assert_eq!(*ui.last_removed.borrow(), selected);
+    assert_eq!(ui.last_catalog.borrow().as_slice(), selected);
+    assert!(ui.catalog_snapshot().iter().all(|e| !selected.contains(e)));
     unsafe {
         DestroyWindow(ui.hwnd);
     }
