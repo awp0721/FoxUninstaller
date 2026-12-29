@@ -188,7 +188,7 @@ impl Item {
         }
     }
 
-    fn size_bytes(&self) -> Option<u128> {
+    pub(crate) fn size_bytes(&self) -> Option<u128> {
         self.data
             .kib
             .map(|kib| u128::from(kib) * 1024)

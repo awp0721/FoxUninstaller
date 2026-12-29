@@ -94,26 +94,7 @@ pub(super) fn capture_window(hwnd: HWND, controls: impl Iterator<Item = HWND>, t
         let old = SelectObject(dc, bmp);
         send(hwnd, WM_PRINTCLIENT, dc as usize, 0);
         for control in controls {
-            if GetWindowLongW(control, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
-                continue;
-            }
-            let mut rect = RECT::default();
-            GetWindowRect(control, &mut rect);
-            let mut p = POINT {
-                x: rect.left,
-                y: rect.top,
-            };
-            ScreenToClient(hwnd, &mut p);
-            let saved = SaveDC(dc);
-            SetViewportOrgEx(dc, p.x, p.y, null_mut());
-            IntersectClipRect(dc, 0, 0, rect.right - rect.left, rect.bottom - rect.top);
-            send(
-                control,
-                WM_PRINT,
-                dc as usize,
-                (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND) as isize,
-            );
-            RestoreDC(dc, saved);
+            assert!(print_child(hwnd, control, dc));
         }
         GdiFlush();
         let pixels = std::slice::from_raw_parts(ptr as *const u8, (w * h * 4) as usize);
@@ -134,12 +115,30 @@ pub(super) fn capture_window(hwnd: HWND, controls: impl Iterator<Item = HWND>, t
 }
 
 #[test]
+fn initial_frame_fits_the_work_area_at_different_scales() {
+    for dpi in [96, 120, 144, 192] {
+        let s = Scale(dpi);
+        assert_eq!(
+            initial_frame_size(s, s.px(1920), s.px(1040)),
+            (s.px(1280), s.px(840))
+        );
+        for (w, h) in [(1366, 728), (1920, 1032), (1024, 768), (500, 340)] {
+            let (cw, ch) = initial_frame_size(s, w, h);
+            assert!(cw > 0 && cw <= w && ch > 0 && ch <= h);
+        }
+    }
+    assert_eq!(initial_frame_size(Scale(96), 1366, 728), (1280, 692));
+    assert_eq!(initial_frame_size(Scale(144), 1920, 1032), (1860, 978));
+}
+
+#[test]
 fn window_filter_sort_selection_and_resize() {
     let ui = Ui::new().unwrap();
     let list = examples();
     ui.scale_controls(Scale(96));
     ui.choose_theme(Some(false));
-    place(ui.hwnd, rect(0, 0, 1050, 720));
+    let (w, h) = initial_frame_size(Scale(96), 1920, 1040);
+    place(ui.hwnd, rect(0, 0, w, h));
     ui.relayout();
     ui.icons.replace(
         list.iter()
@@ -154,6 +153,10 @@ fn window_filter_sort_selection_and_resize() {
     );
     ui.status.replace("已刷新  16:42".into());
     ui.update_model(|m| m.replace(list), false);
+    let layout = ui.layout.get();
+    assert!(layout.panel.left < layout.panel.right);
+    assert!(layout.columns.windows(2).all(|pair| pair[0] < pair[1]));
+    capture(&ui, "startup");
     assert_eq!(send(ui.list, LVM_GETITEMCOUNT, 0, 0), 18);
     assert!(!ui.logo.get().is_null());
     assert!(ui.icons.borrow()[6].is_some());

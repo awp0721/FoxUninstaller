@@ -197,7 +197,8 @@ impl Ui {
     }
     pub(super) fn actions(&self) {
         self.sync_motion();
-        let count = self.selection_count();
+        let selected = self.indices();
+        let count = selected.len();
         let entry = self.entry();
         let idle = self.idle();
         let stop = self.running.get() && self.queue.borrow().can_stop();
@@ -205,7 +206,7 @@ impl Ui {
             let m = self.model.borrow();
             let mut any = false;
             let mut uninstall = false;
-            for i in self.indices() {
+            for &i in &selected {
                 if let Some(item) = m.row(i)
                     && !item.data.component
                 {
@@ -226,10 +227,7 @@ impl Ui {
         let previewable = idle
             && !self.sidebar.awaiting_refresh.get()
             && entry.as_ref().is_some_and(|e| !e.component);
-        if !previewable {
-            self.cancel_preview_delay();
-        }
-        self.sync_preview(previewable && !self.preview_deferred.get());
+        self.sync_preview(previewable, &selected);
         let bar = self.layout.get().status;
         unsafe {
             InvalidateRect(self.hwnd, &bar, 0);
@@ -239,7 +237,6 @@ impl Ui {
                 DETAILS,
                 idle && entry.is_some() && !self.resolving_game.get(),
             ),
-            (PATHS, previewable),
             (UNINSTALL, stop || idle && removable),
             (SCAN, idle && can_scan),
             (
@@ -704,11 +701,11 @@ impl Ui {
         );
         menu.add(
             PATHS,
-            "选中时预览关联路径\tCtrl+I",
-            if self.sidebar.collapsed.get() {
-                0
-            } else {
+            "显示路径预览栏\tCtrl+I",
+            if self.sidebar.visible() {
                 MF_CHECKED
+            } else {
+                0
             },
         );
         menu.add(
@@ -793,12 +790,10 @@ impl Ui {
     }
 
     pub(super) fn context_menu(&self, lp: LPARAM) {
-        let mut p = POINT {
-            x: lp as i16 as i32,
-            y: (lp >> 16) as i16 as i32,
-        };
+        let mut p = mouse_point(lp);
         if p.x == -1 && p.y == -1 {
             let Some(row) = self.selected() else { return };
+            self.select_context_row(row);
             let mut r = RECT::default();
             send(self.list, LVM_GETITEMRECT, row, &mut r as *mut _ as isize);
             p = POINT {
@@ -814,9 +809,7 @@ impl Ui {
                 ScreenToClient(self.list, &mut at);
             }
             let Some(row) = self.hit_row(at) else { return };
-            if !self.selected_row(row) {
-                self.select(Some(row));
-            }
+            self.select_context_row(row);
         }
         let entries = self.entries();
         if entries.is_empty() {
@@ -876,13 +869,8 @@ impl Ui {
                 }
             }
             KEEP_LIST if self.idle() => self.manage_kept(),
-            PATHS | HIDE_PATHS => {
-                let waiting = self.cancel_preview_delay();
-                self.sidebar
-                    .collapsed
-                    .set(id == HIDE_PATHS || !waiting && !self.sidebar.collapsed.get());
-                self.actions();
-            }
+            PATHS => self.set_preview_visible(!self.sidebar.visible()),
+            HIDE_PATHS => self.set_preview_visible(false),
             COMPARE if self.idle() => self.refresh_list(true),
             LEDGER if self.idle() => self.open_ledger(),
             CLEAR_COMPARISON if self.idle() => self.clear_comparison(),

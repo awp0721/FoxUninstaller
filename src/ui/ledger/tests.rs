@@ -159,7 +159,7 @@ fn ranking_partitions_by_drive_and_only_compares_matching_directories() {
 #[test]
 fn main_list_filter_and_selection_map_to_catalog_indices_not_rows() {
     let ui = Ui::new().unwrap();
-    ui.sidebar.collapsed.set(true);
+    ui.handle_command(HIDE_PATHS);
     let mut list = examples();
     list[0].data.component = true;
     ui.update_model(

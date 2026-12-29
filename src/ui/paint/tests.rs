@@ -55,9 +55,38 @@ fn narrow_layout_keeps_every_action_and_name_column_separate() {
 }
 
 #[test]
+fn preview_interpolates_column_edges_and_headers_across_breakpoints() {
+    for s in [Scale(96), Scale(120), Scale(144), Scale(192)] {
+        for width in [480, 680, 748, 840, 980, 1250] {
+            let (w, h) = (s.px(width), s.px(600));
+            let closed = Layout::new(s, w, h, false);
+            let open = Layout::new(s, w, h, true);
+            for step in 0..=32 {
+                let l = Layout::with_panel_progress(s, w, h, step as f32 / 32.0);
+                assert_eq!(l.panel.right, w);
+                assert_eq!(l.panel.left, l.list.right);
+                assert_eq!(l.columns[5] + s.px(17), l.list.right);
+                for (i, pair) in l.columns.windows(2).enumerate() {
+                    let header = l.buttons[8 + i];
+                    assert!(pair[0] <= pair[1]);
+                    assert_eq!(header.left, if i == 0 { s.px(46) } else { pair[0] });
+                    assert_eq!(header.right, pair[1]);
+                    // Every edge stays within half a pixel of linear interpolation.
+                    let delta = open.columns[i + 1] - closed.columns[i + 1];
+                    let actual = pair[1] - closed.columns[i + 1];
+                    assert!((actual * 32 - delta * step).abs() <= 16);
+                }
+                let close_x = l.panel.left + Layout::panel_width(s, w) - s.px(39);
+                assert_eq!(l.buttons[20].left, if close_x < w { close_x } else { 0 });
+            }
+        }
+    }
+}
+
+#[test]
 fn keyboard_focus_after_unchecking_is_visible_without_a_selection_fill() {
     let ui = Ui::new().unwrap();
-    ui.sidebar.collapsed.set(true);
+    ui.handle_command(HIDE_PATHS);
     ui.update_model(|m| m.replace(examples()), false);
     ui.toggle(0);
     ui.toggle(0);
@@ -139,7 +168,7 @@ fn hovering_an_unkept_path_does_not_show_the_kept_background() {
 #[test]
 fn animated_selection_paints_the_check_immediately_and_finishes_in_theme() {
     let ui = Ui::new().unwrap();
-    ui.sidebar.collapsed.set(true);
+    ui.handle_command(HIDE_PATHS);
     ui.update_model(|m| m.replace(examples()), false);
     for (s, dark) in [(Scale(96), false), (Scale(144), true)] {
         ui.scale_controls(s);

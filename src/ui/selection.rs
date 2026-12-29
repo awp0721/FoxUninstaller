@@ -4,8 +4,6 @@ use windows_sys::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 #[cfg(test)]
 mod tests;
 
-pub(super) const CLICK_TIMER: usize = 9;
-
 pub(super) fn mouse_point(lp: LPARAM) -> POINT {
     POINT {
         x: lp as i16 as i32,
@@ -25,7 +23,7 @@ impl Ui {
     }
 
     // A native selection change can generate notifications for the old and new
-    // rows separately. Do not resize the list or start previews in between.
+    // rows separately. Do not start previews in between.
     pub(super) fn change_selection<T>(&self, change: impl FnOnce() -> T) -> T {
         let nested = self.syncing.replace(true);
         let result = change();
@@ -120,12 +118,22 @@ impl Ui {
         (row >= 0).then_some(row as usize)
     }
 
-    pub(super) fn cancel_preview_delay(&self) -> bool {
-        let waiting = self.preview_deferred.replace(false);
-        if waiting {
-            unsafe { KillTimer(self.hwnd, CLICK_TIMER) };
+    // Unlike keyboard navigation, a pointer hit must not scroll a partially
+    // visible row out from under the next mouse message.
+    fn select_pointer_row(&self, row: usize) {
+        self.change_selection(|| {
+            self.state(usize::MAX, LVIS_SELECTED, 0);
+            let bits = LVIS_SELECTED | LVIS_FOCUSED;
+            self.state(row, bits, bits);
+            self.mark(Some(row));
+        });
+    }
+
+    pub(super) fn select_context_row(&self, row: usize) {
+        // Right-clicking a checked row keeps the whole batch selected.
+        if !self.selected_row(row) {
+            self.select_pointer_row(row);
         }
-        waiting
     }
 
     pub(super) fn click_list(&self, keys: WPARAM, lp: LPARAM) {
@@ -143,18 +151,6 @@ impl Ui {
             }
             return;
         };
-        self.cancel_preview_delay();
-        // Do not move the date/size cells out from under a second click.
-        // Only defer when opening the sidebar would cover the pointer.
-        if !self.sidebar.visible() && !self.sidebar.collapsed.get() {
-            let r = client(self.hwnd);
-            let s = self.scale.get();
-            let expanded = Layout::new(s, r.right, r.bottom, true);
-            if p.x >= expanded.list.right - s.px(17) {
-                let timer = unsafe { SetTimer(self.hwnd, CLICK_TIMER, GetDoubleClickTime(), None) };
-                self.preview_deferred.set(timer != 0);
-            }
-        }
         if shift {
             let anchor = self.anchor().or_else(|| self.focused()).unwrap_or(row);
             self.change_selection(|| {
@@ -170,17 +166,7 @@ impl Ui {
         } else if ctrl || p.x < self.scale.get().px(46) || self.selected_row(row) {
             self.toggle(row);
         } else {
-            // Do not ensure-visible on a mouse hit. Moving a partly visible
-            // row would put the second click on a different application.
-            self.change_selection(|| {
-                self.state(usize::MAX, LVIS_SELECTED, 0);
-                self.state(
-                    row,
-                    LVIS_SELECTED | LVIS_FOCUSED,
-                    LVIS_SELECTED | LVIS_FOCUSED,
-                );
-                self.mark(Some(row));
-            });
+            self.select_pointer_row(row);
         }
     }
 

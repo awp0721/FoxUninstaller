@@ -21,7 +21,7 @@ pub const WARM: u32 = rgb(0xfff2e9);
 // Resolve the two theme colors before interpolating. A mixed COLORREF must
 // never be looked up in the theme palette a second time.
 #[derive(Clone, Copy)]
-pub struct Ink(u32);
+pub struct Ink(pub(super) u32);
 
 impl From<u32> for Ink {
     fn from(value: u32) -> Self {
@@ -30,14 +30,14 @@ impl From<u32> for Ink {
 }
 
 impl Ink {
-    fn blend(from: u32, to: u32, t: f32) -> Self {
+    pub(super) fn blend(from: u32, to: impl Into<Ink>, t: f32) -> Self {
         if t <= 0.0 {
             return from.into();
         }
         if t >= 1.0 {
             return to.into();
         }
-        let (from, to) = (theme::tone(from), theme::tone(to));
+        let (from, to) = (theme::tone(from), to.into().0);
         let channel = |shift: u32| {
             let a = ((from >> shift) & 255) as f32;
             let b = ((to >> shift) & 255) as f32;
@@ -79,6 +79,46 @@ pub fn client(win: HWND) -> RECT {
 pub fn invalidate(win: HWND) {
     unsafe {
         InvalidateRect(win, null(), 0);
+    }
+}
+
+// Test windows can have visible children even when the parent is hidden.
+pub(super) fn shown(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_VISIBLE != 0
+}
+
+// Paint a native control relative to the parent's origin in a memory DC.
+pub(super) fn print_child(parent: HWND, child: HWND, dc: HDC) -> bool {
+    if !shown(child) {
+        return true;
+    }
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(child, &mut r) == 0 {
+            return false;
+        }
+        let mut p = POINT {
+            x: r.left,
+            y: r.top,
+        };
+        if ScreenToClient(parent, &mut p) == 0 {
+            return false;
+        }
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return false;
+        }
+        let placed = OffsetViewportOrgEx(dc, p.x, p.y, null_mut()) != 0;
+        if placed {
+            IntersectClipRect(dc, 0, 0, r.right - r.left, r.bottom - r.top);
+            send(
+                child,
+                WM_PRINT,
+                dc as usize,
+                (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND) as isize,
+            );
+        }
+        RestoreDC(dc, saved) != 0 && placed
     }
 }
 
@@ -174,7 +214,7 @@ impl Canvas {
             RoundRect(self.dc, r.left, r.top, r.right, r.bottom, diam, diam);
         }
     }
-    pub fn text(&self, label: &str, r: RECT, font: &Font, color: u32, alignment: u32) {
+    pub fn text(&self, label: &str, r: RECT, font: &Font, color: impl Into<Ink>, alignment: u32) {
         self.text_with_font(label, r, font.handle(), color, alignment)
     }
     pub(super) fn text_with_font(
@@ -182,7 +222,7 @@ impl Canvas {
         label: &str,
         mut r: RECT,
         font: HFONT,
-        color: u32,
+        color: impl Into<Ink>,
         alignment: u32,
     ) {
         // The empty UTF-16 Vec has a dangling sentinel pointer (0x2). DrawTextW can
@@ -193,7 +233,7 @@ impl Canvas {
         let label = wide(label);
         unsafe {
             SelectObject(self.dc, font);
-            SetTextColor(self.dc, theme::tone(color));
+            SetTextColor(self.dc, color.into().0);
             DrawTextW(
                 self.dc,
                 label.as_ptr(),
@@ -253,7 +293,8 @@ impl Canvas {
             }
         }
     }
-    pub fn folder(&self, x: i32, y: i32, s: Scale, ink: u32, bg: impl Into<Ink>) {
+    pub fn folder(&self, x: i32, y: i32, s: Scale, ink: impl Into<Ink>, bg: impl Into<Ink>) {
+        let ink = ink.into();
         let bg = bg.into();
         let p = |n| s.px(n);
         self.round(rect(x, y, p(7), p(6)), p(2), bg, ink);
@@ -285,7 +326,16 @@ pub struct Layout {
     pub columns: [i32; 6],
 }
 impl Layout {
+    #[cfg(test)]
     pub fn new(s: Scale, w: i32, h: i32, preview: bool) -> Self {
+        Self::with_panel_progress(s, w, h, if preview { 1.0 } else { 0.0 })
+    }
+
+    pub(super) fn panel_width(s: Scale, w: i32) -> i32 {
+        (w * 31 / 100).clamp(s.px(276), s.px(368))
+    }
+
+    pub(super) fn with_panel_progress(s: Scale, w: i32, h: i32, progress: f32) -> Self {
         let px = |n| s.px(n);
         let mut b = [RECT::default(); BUTTONS.len()];
         let x = w - px(20);
@@ -359,17 +409,49 @@ impl Layout {
         if w >= px(650) {
             b[26] = rect(w - px(318), status.top + px(4), px(96), px(29));
         }
-        let panel_width = if preview {
-            (w * 31 / 100).clamp(px(276), px(368))
-        } else {
-            0
-        };
+        let progress = progress.clamp(0.0, 1.0);
+        let expanded = Self::panel_width(s, w);
+        let panel_width = (expanded as f32 * progress).round() as i32;
         let body = w - panel_width;
         let panel = rect(body, px(129), panel_width, (status.top - px(129)).max(0));
-        if preview {
-            b[20] = rect(w - px(39), px(131), px(32), px(31));
+        let close_x = panel.left + expanded - px(39);
+        if close_x < w {
+            b[20] = rect(close_x, px(131), px(32), px(31));
         }
         let list = rect(0, px(165), body, (status.top - px(165)).max(1));
+        // Resolve responsive breakpoints only at the two endpoints. A column
+        // that disappears shrinks to zero along with its header.
+        let columns = if progress == 0.0 || progress == 1.0 {
+            Self::column_edges(s, body)
+        } else {
+            let closed = Self::column_edges(s, w);
+            let open = Self::column_edges(s, w - expanded);
+            std::array::from_fn(|i| {
+                closed[i] + ((open[i] - closed[i]) as f32 * progress).round() as i32
+            })
+        };
+        for i in 0..5 {
+            b[8 + i] = rect(
+                columns[i],
+                px(129),
+                columns[i + 1] - columns[i],
+                list.top - px(129),
+            );
+        }
+        b[18] = rect(0, px(129), px(46), list.top - px(129));
+        b[8].left = px(46);
+        Self {
+            search,
+            list,
+            panel,
+            status,
+            buttons: b,
+            columns,
+        }
+    }
+
+    fn column_edges(s: Scale, body: i32) -> [i32; 6] {
+        let px = |n| s.px(n);
         let last = body - px(17);
         let date = if body >= px(678) {
             (body * 14 / 100).clamp(px(102), px(160))
@@ -391,32 +473,14 @@ impl Layout {
         } else {
             0
         };
-        let columns = [
+        [
             0,
             last - date - amount - ver - publisher,
             last - date - amount - ver,
             last - date - amount,
             last - date,
             last,
-        ];
-        for i in 0..5 {
-            b[8 + i] = rect(
-                columns[i],
-                px(129),
-                columns[i + 1] - columns[i],
-                list.top - px(129),
-            );
-        }
-        b[18] = rect(0, px(129), px(46), list.top - px(129));
-        b[8].left = px(46);
-        Self {
-            search,
-            list,
-            panel,
-            status,
-            buttons: b,
-            columns,
-        }
+        ]
     }
 }
 
@@ -501,6 +565,7 @@ impl Ui {
         c.fill(rect(0, px(129), w, l.list.top - px(129)), PALE);
         c.fill(rect(0, l.list.top - 1, w, 1), LINE);
         if model.visible.is_empty() {
+            let w = l.list.right;
             let y = (l.list.top + l.list.bottom) / 2;
             let (title, hint) = if self.scanning.get() {
                 ("正在读取已安装的软件…", "")
@@ -540,7 +605,7 @@ impl Ui {
                 DT_CENTER,
             );
         }
-        if self.sidebar.visible() {
+        if l.panel.left < l.panel.right {
             self.draw_preview(&c, f);
         }
         c.fill(l.status, PALE);
@@ -682,9 +747,15 @@ impl Ui {
                         if hover { TEXT } else { SOFT },
                     )
                 };
+                let alpha = self.motion.paths();
                 c.fill(r, PALE);
-                c.round(r, px(9), bg, stroke);
-                c.text(label, r, &f.small, ink, DT_CENTER);
+                c.round(
+                    r,
+                    px(9),
+                    Ink::blend(PALE, bg, alpha),
+                    Ink::blend(PALE, stroke, alpha),
+                );
+                c.text(label, r, &f.small, Ink::blend(PALE, ink, alpha), DT_CENTER);
             }
             PATHS => {
                 let open = self.sidebar.visible();
@@ -725,7 +796,7 @@ impl Ui {
                     "\u{e711}",
                     r,
                     &f.mini,
-                    if hover { TEXT } else { MUTED },
+                    Ink::blend(PALE, if hover { TEXT } else { MUTED }, self.motion.panel()),
                     DT_CENTER,
                 );
             }

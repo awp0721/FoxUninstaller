@@ -9,6 +9,7 @@ mod ledger;
 mod modal;
 mod motion;
 mod paint;
+mod placement;
 mod preview;
 mod review;
 mod selection;
@@ -183,6 +184,7 @@ enum Event {
 
 struct Ui {
     access: access::Access,
+    placement: placement::State,
     hwnd: HWND,
     list: HWND,
     edit: HWND,
@@ -209,7 +211,6 @@ struct Ui {
     confirming: Cell<bool>,
     applying: Cell<bool>,
     syncing: Cell<bool>,
-    preview_deferred: Cell<bool>,
     resolving_game: Cell<bool>,
     preference: Cell<Option<bool>>,
     queue: RefCell<batch::Queue>,
@@ -263,6 +264,22 @@ fn send(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     unsafe { SendMessageW(hwnd, msg, wp, lp) }
 }
 
+fn initial_frame_size(s: Scale, w: i32, h: i32) -> (i32, i32) {
+    // Leave room for all five columns alongside the default preview pane.
+    // Scale each axis independently to fit the desktop above the taskbar.
+    (
+        s.px(1280).min(w - s.px(40)).max(520).min(w),
+        s.px(840).min(h - s.px(36)).max(350).min(h),
+    )
+}
+
+fn minimum_frame_size(s: Scale) -> POINT {
+    POINT {
+        x: s.px(748),
+        y: s.px(420),
+    }
+}
+
 fn create_frame() -> Result<HWND, String> {
     unsafe {
         let init = INITCOMMONCONTROLSEX {
@@ -296,10 +313,7 @@ fn create_frame() -> Result<HWND, String> {
             );
         }
         let (w, h) = (work.right - work.left, work.bottom - work.top);
-        let (cw, ch) = (
-            s.px(1050).min(w - s.px(40)).max(520),
-            s.px(720).min(h - s.px(36)).max(350),
-        );
+        let (cw, ch) = initial_frame_size(s, w, h);
         let hwnd = CreateWindowExW(
             WS_EX_ACCEPTFILES,
             CLASS,
@@ -323,11 +337,12 @@ fn create_frame() -> Result<HWND, String> {
 
 impl Ui {
     fn new() -> Result<Rc<Self>, String> {
-        Self::with_access(access::Access::normal())
+        Self::with_access(access::Access::normal(), None)
     }
 
-    fn with_access(access: access::Access) -> Result<Rc<Self>, String> {
+    fn with_access(access: access::Access, settings: Option<&str>) -> Result<Rc<Self>, String> {
         let hwnd = create_frame()?;
+        let placement = placement::State::restore(hwnd, settings);
         let title = if access.elevated {
             w!("Fox Uninstaller · 卸载狐（管理员）")
         } else {
@@ -374,6 +389,7 @@ impl Ui {
         let scale = Scale(unsafe { GetDpiForWindow(hwnd) }.max(96));
         let ui = Rc::new(Self {
             access,
+            placement,
             hwnd,
             list,
             edit,
@@ -400,7 +416,6 @@ impl Ui {
             confirming: Cell::default(),
             applying: Cell::default(),
             syncing: Cell::default(),
-            preview_deferred: Cell::default(),
             resolving_game: Cell::default(),
             preference: Cell::default(),
             queue: RefCell::default(),
@@ -461,6 +476,7 @@ impl Ui {
             .expect("known control ID")]
     }
     fn scale_controls(&self, s: Scale) {
+        self.sidebar.clear_closing_frame();
         self.scale.set(s);
         let fonts = Fonts::new(s);
         send(self.edit, WM_SETFONT, fonts.body.handle() as usize, 0);
@@ -489,54 +505,92 @@ impl Ui {
         unsafe { SetFocus(if empty { self.edit } else { self.list }) };
     }
     fn relayout(&self) {
+        self.apply_layout(true);
+    }
+
+    fn layout_panel(&self) {
+        self.apply_layout(false);
+    }
+
+    fn apply_layout(&self, full: bool) {
         let r = client(self.hwnd);
         if r.right < 1 || r.bottom < 1 {
             return;
         }
         let s = self.scale.get();
-        let l = Layout::new(s, r.right, r.bottom, self.sidebar.visible());
-        self.layout.set(l);
+        let progress = self.motion.panel_progress(self.sidebar.visible());
+        let l = Layout::with_panel_progress(s, r.right, r.bottom, progress);
+        let old = self.layout.replace(l);
         for (i, &hwnd) in self.buttons.iter().enumerate() {
+            if !full && !matches!(BUTTONS[i], HIDE_PATHS | FIRST_COL..=LAST_COL) {
+                continue;
+            }
             if matches!(BUTTONS[i], KEEP_PATH | LOOKUP_PATH) {
                 continue; // Positioned with the selected path in layout_paths.
             }
-            place(hwnd, l.buttons[i]);
+            let area = l.buttons[i];
+            let visible =
+                area.right > area.left && (BUTTONS[i] != HIDE_PATHS || self.sidebar.visible());
+            if full || visible {
+                place(hwnd, area);
+            }
             if matches!(
                 BUTTONS[i],
                 DETAILS | FOLDER | RECOVER | COMPARE | LEDGER | HIDE_PATHS | FIRST_COL..=LAST_COL
             ) {
-                let visible = l.buttons[i].right > l.buttons[i].left;
                 if !visible && unsafe { GetFocus() } == hwnd {
                     self.focus_content();
                 }
-                show(hwnd, visible);
+                if full || visible != shown(hwnd) {
+                    show(hwnd, visible);
+                }
+                if visible && !full {
+                    invalidate(hwnd);
+                }
             }
         }
-        let end = if self.model.borrow().query.is_empty() {
-            s.px(64)
-        } else {
-            s.px(35)
-        };
-        place(
-            self.edit,
-            RECT {
-                left: l.search.left + s.px(38),
-                top: l.search.top + s.px(9),
-                right: l.search.right - end,
-                bottom: l.search.bottom - s.px(5),
-            },
-        );
-        place(self.list, l.list);
-        for i in 0..5 {
-            send(
-                self.list,
-                LVM_SETCOLUMNWIDTH,
-                i,
-                (l.columns[i + 1] - l.columns[i]).max(0) as isize,
+        if full {
+            let end = if self.model.borrow().query.is_empty() {
+                s.px(64)
+            } else {
+                s.px(35)
+            };
+            place(
+                self.edit,
+                RECT {
+                    left: l.search.left + s.px(38),
+                    top: l.search.top + s.px(9),
+                    right: l.search.right - end,
+                    bottom: l.search.bottom - s.px(5),
+                },
             );
         }
-        self.layout_paths();
-        invalidate(self.hwnd);
+        // Grow the viewport before the columns and shrink it after them.
+        // Otherwise the native list briefly adds a horizontal scrollbar.
+        let shrinking = l.list.right < old.list.right;
+        if !shrinking && (full || l.list.right != old.list.right) {
+            place(self.list, l.list);
+        }
+        for shrink_column in [true, false] {
+            for i in 0..5 {
+                let before = old.columns[i + 1] - old.columns[i];
+                let width = l.columns[i + 1] - l.columns[i];
+                if (width < before) == shrink_column && (full || width != before) {
+                    send(self.list, LVM_SETCOLUMNWIDTH, i, width.max(0) as isize);
+                }
+            }
+        }
+        if shrinking {
+            place(self.list, l.list);
+        }
+        if full {
+            self.layout_paths();
+            invalidate(self.hwnd);
+        } else {
+            self.move_paths();
+            let body = RECT { left: 0, ..l.panel };
+            unsafe { InvalidateRect(self.hwnd, &body, 0) };
+        }
         invalidate(self.list);
     }
     fn selection_count(&self) -> usize {
@@ -769,6 +823,25 @@ unsafe extern "system" fn list_proc(
                 ui.click_list(wp, lp);
                 return 0;
             }
+            // The native list changes selection on button down, before
+            // WM_CONTEXTMENU. Keep the hit row and column under the pointer.
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
+                if let Some(row) = ui.hit_row(mouse_point(lp)) {
+                    ui.focus_cues(false);
+                    unsafe { SetFocus(ui.list) };
+                    ui.select_context_row(row);
+                }
+                return 0;
+            }
+            WM_RBUTTONUP => {
+                if ui
+                    .hit_row(mouse_point(lp))
+                    .is_some_and(|row| ui.selected_row(row))
+                {
+                    return unsafe { DefWindowProcW(h, msg, wp, lp) };
+                }
+                return 0;
+            }
             WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE => {
                 let result = unsafe { DefSubclassProc(h, msg, wp, lp) };
                 invalidate(h);
@@ -921,7 +994,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_ERASEBKGND => 1,
             WM_CTLCOLOREDIT => theme::field(wp as HDC, WHITE),
             WM_CTLCOLORSTATIC if lp as HWND == ui.sidebar.text.get() => {
-                theme::field(wp as HDC, PALE)
+                let brush = theme::field(wp as HDC, PALE);
+                SetTextColor(wp as HDC, Ink::blend(PALE, TEXT, ui.motion.paths()).0);
+                brush
             }
             WM_CTLCOLORLISTBOX if lp as HWND == ui.sidebar.list.get() => {
                 theme::field(wp as HDC, WHITE)
@@ -934,6 +1009,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 0
             }
             WM_SIZE => {
+                ui.placement.resized(wp as u32);
                 if wp as u32 != SIZE_MINIMIZED {
                     ui.resize()
                 }
@@ -941,11 +1017,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_GETMINMAXINFO => {
                 let info = &mut *(lp as *mut MINMAXINFO);
-                let s = ui.scale.get();
-                info.ptMinTrackSize = POINT {
-                    x: s.px(748),
-                    y: s.px(420),
-                };
+                info.ptMinTrackSize = minimum_frame_size(ui.scale.get());
                 0
             }
             WM_DPICHANGED => {
@@ -1020,12 +1092,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 ui.advance_motion();
                 0
             }
-            WM_TIMER if wp == selection::CLICK_TIMER => {
-                if ui.cancel_preview_delay() {
-                    ui.actions();
-                }
-                0
-            }
             WM_TIMER if wp == preview::TIMER => {
                 ui.start_preview();
                 0
@@ -1040,7 +1106,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 ui.stop_queue();
                 0
             }
+            WM_ENDSESSION if wp != 0 => {
+                ui.placement.save(hwnd);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_DESTROY => {
+                ui.placement.save(hwnd);
                 ui.sidebar.cancel(hwnd);
                 ui.generation.fetch_add(1, Ordering::Relaxed);
                 CURRENT.with(|slot| {
@@ -1134,10 +1205,15 @@ pub fn run() -> Result<(), String> {
     let Some(access) = access::Access::startup() else {
         return Ok(());
     };
-    let ui = Ui::with_access(access)?;
+    let ui = Ui::with_access(access, Some(crate::local::KEY))?;
+    let show = ui.placement.show_command();
     ui.refresh();
     unsafe {
-        ShowWindow(ui.hwnd, SW_SHOWNORMAL);
+        ShowWindow(ui.hwnd, show);
+        // A launcher (including the elevation helper) can override the first show.
+        if show == SW_SHOWMAXIMIZED && IsZoomed(ui.hwnd) == 0 && IsWindowVisible(ui.hwnd) != 0 {
+            ShowWindow(ui.hwnd, SW_SHOWMAXIMIZED);
+        }
         UpdateWindow(ui.hwnd);
         let mut msg = MSG::default();
         loop {

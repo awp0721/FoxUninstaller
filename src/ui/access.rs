@@ -220,7 +220,7 @@ mod tests {
         unsafe { DestroyWindow(ui.hwnd) };
         let mut access = Access::normal();
         access.elevated = true;
-        let admin = Ui::with_access(access).unwrap();
+        let admin = Ui::with_access(access, None).unwrap();
         assert!(!admin.can_elevate());
         assert!(admin.caution(&[]).contains("管理员"));
         unsafe { DestroyWindow(admin.hwnd) };

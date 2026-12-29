@@ -1,4 +1,6 @@
 //! Selection preview and session exclusions. No scan or worker at startup.
+mod closing;
+mod summary;
 #[cfg(test)]
 mod tests;
 
@@ -24,11 +26,13 @@ enum SizeState {
 
 #[derive(Default)]
 pub(super) struct Sidebar {
-    pub(super) collapsed: Cell<bool>,
+    collapsed: Cell<bool>,
+    summary: RefCell<Option<summary::Summary>>,
     pub(super) awaiting_refresh: Cell<bool>,
     pub(super) list: Cell<HWND>,
     pub(super) text: Cell<HWND>,
     index: Cell<Option<usize>>,
+    closing: RefCell<Option<closing::ClosingFrame>>,
     version: Arc<AtomicU64>,
     scheduled: Cell<bool>,
     worker: RefCell<Option<Sender<Request>>>,
@@ -41,8 +45,16 @@ pub(super) struct Sidebar {
 }
 
 impl Sidebar {
+    pub(super) fn clear_closing_frame(&self) {
+        self.closing.take();
+    }
+
     pub(super) fn visible(&self) -> bool {
-        self.index.get().is_some()
+        !self.collapsed.get()
+    }
+
+    pub(super) fn has_preview(&self) -> bool {
+        self.visible() && self.index.get().is_some()
     }
 
     pub(super) fn cancel(&self, hwnd: HWND) {
@@ -76,6 +88,7 @@ impl Sidebar {
     }
 
     pub(super) fn theme(&self) {
+        self.clear_closing_frame();
         for hwnd in [self.list.get(), self.text.get()] {
             if !hwnd.is_null() {
                 theme::controls(hwnd);
@@ -125,20 +138,50 @@ impl Sidebar {
 }
 
 impl Ui {
-    pub(super) fn sync_preview(&self, available: bool) {
+    // Only a view command can move the split. Capture the outgoing pixels
+    // before changing visibility or clearing native path controls.
+    pub(super) fn set_preview_visible(&self, open: bool) {
         let side = &self.sidebar;
-        let next = if available && !side.collapsed.get() {
-            self.selected()
-                .and_then(|row| self.model.borrow().visible.get(row).copied())
+        if side.visible() == open {
+            return;
+        }
+        let closing = if !open && self.motion.enabled() {
+            closing::ClosingFrame::capture(self, self.layout.get().panel)
         } else {
             None
         };
-        let old = side.index.replace(next);
+        side.closing.replace(closing);
+        side.collapsed.set(!open);
+        self.animate_preview_toggle(open);
+        self.actions();
+    }
+
+    pub(super) fn sync_preview(&self, available: bool, selected: &[usize]) {
+        let side = &self.sidebar;
+        let next = if available && side.visible() {
+            selected
+                .first()
+                .and_then(|&row| self.model.borrow().visible.get(row).copied())
+        } else {
+            None
+        };
+        let summary =
+            (side.visible() && next.is_none()).then(|| summary::Summary::new(self, selected));
+        let old = side.index.get();
+        if old == next && *side.summary.borrow() == summary {
+            return;
+        }
+        side.summary.replace(summary);
+        if side.visible() {
+            self.reveal_paths();
+            self.invalidate_panel();
+        }
         if old == next {
             return;
         }
+        side.index.set(next);
         side.cancel(self.hwnd);
-        // A modal dialog also temporarily hides the panel. Remember the
+        // Modal dialogs temporarily suspend path lookups. Remember the
         // address, since a fresh preview can return rows in a different order.
         if let Some(paths) = side.paths.take()
             && let Some(index) = old
@@ -154,7 +197,6 @@ impl Ui {
                 && [
                     side.list.get(),
                     side.text.get(),
-                    self.button(HIDE_PATHS),
                     self.button(KEEP_PATH),
                     self.button(LOOKUP_PATH),
                 ]
@@ -172,10 +214,6 @@ impl Ui {
             show(self.button(LOOKUP_PATH), false);
             send(side.list.get(), LB_RESETCONTENT, 0, 0);
         }
-        if old.is_some() != next.is_some() {
-            self.relayout();
-            invalidate(self.button(PATHS));
-        }
         let Some(index) = next else { return };
         let cached = side.cache.borrow().get(&index).cloned();
         if let Some((paths, size)) = cached {
@@ -188,7 +226,6 @@ impl Ui {
         if unsafe { SetTimer(self.hwnd, TIMER, DELAY_MS, None) } == 0 {
             self.start_preview();
         }
-        self.invalidate_panel();
     }
 
     pub(super) fn start_preview(&self) {
@@ -205,8 +242,9 @@ impl Ui {
         if !side.submit(self, Request { id, index, entries }) {
             side.error.set(Some("无法启动预览，请按 F5 重试"));
             side.size.set(SizeState::Unavailable);
-            self.invalidate_panel();
         }
+        self.reveal_paths();
+        self.invalidate_panel();
     }
 
     // Stable across sorting and filtering. Shared by the sidebar, review
@@ -284,7 +322,7 @@ impl Ui {
         self.invalidate_panel();
     }
 
-    fn invalidate_panel(&self) {
+    pub(super) fn invalidate_panel(&self) {
         let panel = self.layout.get().panel;
         unsafe { InvalidateRect(self.hwnd, &panel, 0) };
     }
@@ -338,6 +376,7 @@ impl Ui {
 
     fn show_paths(&self, paths: Arc<cleanup::Preview>) {
         let side = &self.sidebar;
+        self.reveal_paths();
         side.paths.replace(Some(paths.clone()));
         if !paths.paths.is_empty() {
             if self.ensure_path_controls() {
@@ -395,7 +434,7 @@ impl Ui {
 
     pub(super) fn selected_folder(&self) -> Option<String> {
         let side = &self.sidebar;
-        if !side.visible() || side.list.get().is_null() || side.error.get().is_some() {
+        if !side.has_preview() || side.list.get().is_null() || side.error.get().is_some() {
             return None;
         }
         let row = send(side.list.get(), LB_GETCURSEL, 0, 0) as usize;
@@ -406,7 +445,7 @@ impl Ui {
 
     pub(super) fn selected_policy(&self) -> Option<cleanup::PathPolicy> {
         let side = &self.sidebar;
-        if !side.visible() || side.list.get().is_null() || side.error.get().is_some() {
+        if !side.has_preview() || side.list.get().is_null() || side.error.get().is_some() {
             return None;
         }
         let row = send(side.list.get(), LB_GETCURSEL, 0, 0) as usize;
@@ -465,12 +504,35 @@ impl PanelLayout {
 }
 
 impl Ui {
+    // Keep the preview's internal layout at its final width. Windows clips
+    // the part beyond the right edge instead of rewrapping text every frame.
+    fn preview_layout(&self) -> Layout {
+        let mut l = self.layout.get();
+        l.panel.right = l.panel.left + Layout::panel_width(self.scale.get(), l.panel.right);
+        l
+    }
+
+    fn position_paths(&self) -> PanelLayout {
+        let area = PanelLayout::new(self.preview_layout(), self.scale.get());
+        place(self.sidebar.list.get(), area.list);
+        place(self.sidebar.text.get(), area.text);
+        place(self.button(KEEP_PATH), area.keep);
+        place(self.button(LOOKUP_PATH), area.lookup);
+        area
+    }
+
+    pub(super) fn move_paths(&self) {
+        if shown(self.sidebar.list.get()) {
+            self.position_paths();
+        }
+    }
+
     pub(super) fn layout_paths(&self) {
         let side = &self.sidebar;
         if side.list.get().is_null() {
             return;
         }
-        let visible = side.visible()
+        let visible = side.has_preview()
             && side.error.get().is_none()
             && side
                 .paths
@@ -478,12 +540,8 @@ impl Ui {
                 .as_ref()
                 .is_some_and(|p| !p.paths.is_empty());
         if visible {
-            let area = PanelLayout::new(self.layout.get(), self.scale.get());
+            let area = self.position_paths();
             send(side.list.get(), LB_SETITEMHEIGHT, 0, area.row as isize);
-            place(side.list.get(), area.list);
-            place(side.text.get(), area.text);
-            place(self.button(KEEP_PATH), area.keep);
-            place(self.button(LOOKUP_PATH), area.lookup);
             let list = side.list.get();
             let active = send(list, LB_GETCURSEL, 0, 0);
             let top = send(list, LB_GETTOPINDEX, 0, 0);
@@ -503,7 +561,16 @@ impl Ui {
 
     pub(super) fn draw_preview(&self, c: &Canvas, f: &Fonts) {
         let side = &self.sidebar;
+        if !side.visible() {
+            if let Some(frame) = side.closing.borrow().as_ref() {
+                frame.draw(c, self.layout.get().panel);
+            }
+            return;
+        }
         let Some(index) = side.index.get() else {
+            if let Some(summary) = side.summary.borrow().as_ref() {
+                summary.draw(self, c, f);
+            }
             return;
         };
         let model = self.model.borrow();
@@ -512,13 +579,21 @@ impl Ui {
         };
         let s = self.scale.get();
         let px = |v| s.px(v);
-        let l = self.layout.get();
+        let l = self.preview_layout();
         let panel = l.panel;
         let area = PanelLayout::new(l, s);
         let width = panel.right - panel.left;
         let x = panel.left + px(16);
         let w = width - px(32);
         let paths = side.paths.borrow();
+        let panel_alpha = self.motion.panel();
+        let header_ink = |color| Ink::blend(PALE, color, panel_alpha);
+        let body_alpha = if side.scheduled.get() {
+            self.motion.paths()
+        } else {
+            panel_alpha
+        };
+        let body_ink = |color| Ink::blend(WHITE, color, body_alpha);
         let count = paths.as_ref().map_or(0, |p| p.paths.len());
         let header = if count > 0 {
             format!("关联路径  ·  {count}")
@@ -529,7 +604,7 @@ impl Ui {
             &header,
             rect(x, panel.top, w - px(90), area.top - panel.top),
             &f.bold,
-            TEXT,
+            header_ink(TEXT),
             DT_LEFT,
         );
         let shared = paths.as_ref().is_some_and(|p| {
@@ -551,7 +626,7 @@ impl Ui {
                 area.top - panel.top,
             ),
             &f.small,
-            if shared { ACCENT } else { MUTED },
+            header_ink(if shared { ACCENT } else { MUTED }),
             DT_RIGHT,
         );
         let mut y = area.top;
@@ -560,7 +635,7 @@ impl Ui {
                 &item.data.name,
                 rect(x, y + px(6), w, px(36)),
                 &f.bold,
-                TEXT,
+                body_ink(TEXT),
                 DT_LEFT,
             );
             y += px(40);
@@ -585,19 +660,25 @@ impl Ui {
                 label,
                 rect(left, y + tick, cell, px(20)),
                 &f.small,
-                MUTED,
+                body_ink(MUTED),
                 DT_LEFT,
             );
             c.text(
                 &value,
                 rect(left, y + tick + px(19), cell, px(25)),
                 &f.bold,
-                ink,
+                body_ink(ink),
                 DT_LEFT,
             );
         }
-        c.fill(rect(panel.left + half, y + tick + px(4), 1, px(35)), LINE);
-        c.fill(rect(panel.left, area.list.top - 1, width, 1), LINE);
+        c.fill(
+            rect(panel.left + half, y + tick + px(4), 1, px(35)),
+            body_ink(LINE),
+        );
+        c.fill(
+            rect(panel.left, area.list.top - 1, width, 1),
+            body_ink(LINE),
+        );
         if count == 0 || side.error.get().is_some() {
             let (title, sub) = if let Some(reason) = side.error.get() {
                 (reason, "")
@@ -607,18 +688,28 @@ impl Ui {
                 } else {
                     ("未找到可确认的关联路径", "已排除共享目录和不确定的匹配")
                 }
+            } else if side.scheduled.get() {
+                // During keyboard navigation no lookup has started yet.
+                ("", "")
             } else {
                 ("正在检查关联路径…", "")
             };
             let mid = (area.list.top + panel.bottom) / 2;
+            let result_ink = |color| Ink::blend(WHITE, color, self.motion.paths());
             c.text(
                 title,
                 rect(x, mid - px(25), w, px(25)),
                 &f.regular,
-                SOFT,
+                result_ink(SOFT),
                 DT_CENTER,
             );
-            c.text(sub, rect(x, mid, w, px(22)), &f.small, MUTED, DT_CENTER);
+            c.text(
+                sub,
+                rect(x, mid, w, px(22)),
+                &f.small,
+                result_ink(MUTED),
+                DT_CENTER,
+            );
         } else {
             c.fill(
                 rect(
@@ -643,13 +734,13 @@ impl Ui {
                 },
                 rect(x, area.keep.top, end - x - px(4), px(25)),
                 &f.small,
-                SOFT,
+                Ink::blend(PALE, SOFT, self.motion.paths()),
                 DT_LEFT,
             );
         }
         c.fill(
             rect(panel.left, panel.top, 1, panel.bottom - panel.top),
-            LINE,
+            body_ink(LINE),
         );
     }
 
@@ -670,8 +761,10 @@ impl Ui {
         let y = r.top + px(if dense { 1 } else { 7 });
         let x = r.left + px(15);
         let w = r.right - x - px(14);
-        c.fill(r, if chosen { WARM } else { WHITE });
-        let ink = if chosen { ACCENT } else { SOFT };
+        let fade = |color| Ink::blend(WHITE, color, self.motion.paths());
+        let bg = fade(if chosen { WARM } else { WHITE });
+        c.fill(r, bg);
+        let ink = fade(if chosen { ACCENT } else { SOFT });
         if path.label == "软件设置" {
             c.text(
                 "\u{e713}",
@@ -681,7 +774,7 @@ impl Ui {
                 DT_LEFT,
             );
         } else {
-            c.folder(x, y + px(4), s, ink, if chosen { WARM } else { WHITE });
+            c.folder(x, y + px(4), s, ink, bg);
         }
         c.text(
             path.label,
@@ -701,11 +794,11 @@ impl Ui {
                 marker,
                 rect(x + px(90), y, w - px(90), px(21)),
                 &f.small,
-                if marker == "估算来源" {
+                fade(if marker == "估算来源" {
                     MUTED
                 } else {
                     ACCENT
-                },
+                }),
                 DT_RIGHT,
             );
         }
@@ -713,17 +806,17 @@ impl Ui {
             &path.path,
             rect(x, y + px(20), w, px(21)),
             &f.regular,
-            TEXT,
+            fade(TEXT),
             DT_LEFT,
         );
         c.text(
             &path.reason,
             rect(x, y + px(41), w, px(18)),
             &f.small,
-            MUTED,
+            fade(MUTED),
             DT_LEFT,
         );
-        c.fill(rect(x, r.bottom - 1, w, 1), LINE);
+        c.fill(rect(x, r.bottom - 1, w, 1), fade(LINE));
         if draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0 {
             c.focus(inset(r, px(3), px(2)));
         }

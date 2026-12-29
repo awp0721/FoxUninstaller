@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn a_late_game_folder_does_not_open_after_changing_selection() {
         let ui = Ui::new().unwrap();
-        ui.sidebar.collapsed.set(true);
+        ui.handle_command(HIDE_PATHS);
         ui.update_model(|m| m.replace(super::super::tests::examples()), false);
         ui.select(Some(1));
         let previous = ui.entry().unwrap();
@@ -144,7 +144,7 @@ mod tests {
         let expected = std::env::var_os("FOX_TEST_STEAM_DIR").unwrap();
         let key = format!("Steam App {id}");
         let ui = Ui::new().unwrap();
-        ui.sidebar.collapsed.set(true);
+        ui.handle_command(HIDE_PATHS);
         ui.update_model(|m| m.replace(registry::enumerate().items), false);
         let row = {
             let m = ui.model.borrow();

@@ -1,12 +1,12 @@
 use super::*;
 use crate::ui::tests::examples;
+use windows_sys::Win32::System::SystemServices::MK_RBUTTON;
 
 fn window(dpi: u32) -> Rc<Ui> {
     let ui = Ui::new().unwrap();
     let s = Scale(dpi);
     ui.scale_controls(s);
     place(ui.hwnd, rect(0, 0, s.px(1050), s.px(720)));
-    ui.sidebar.collapsed.set(true);
     ui.update_model(|m| m.replace(examples()), false);
     ui
 }
@@ -35,17 +35,33 @@ fn click(ui: &Ui, x: i32, row: usize, keys: u32, double: bool) {
 fn two_clicks_on_any_column_clear_selection_and_actions() {
     for dpi in [96, 120, 144, 192] {
         let ui = window(dpi);
-        for x in [22, 58, 125, 405, 650, 815, 930, 1002] {
-            for double in [false, true] {
-                click(&ui, x, 1, 0, false);
-                assert_eq!(ui.indices(), [1], "{x} at {dpi}");
-                assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
-                click(&ui, x, 1, 0, double);
-                assert!(ui.indices().is_empty(), "{x} at {dpi}, double={double}");
-                for id in [UNINSTALL, SCAN, FORCE, DETAILS, PATHS, FOLDER] {
-                    assert_eq!(unsafe { IsWindowEnabled(ui.button(id)) }, 0, "{id}");
+        for open in [true, false] {
+            if !open {
+                ui.handle_command(HIDE_PATHS);
+            }
+            let width = client(ui.list).right;
+            let columns = ui.layout.get().columns;
+            for x in [22, 58, 125, 260, 405, 550, 650, 815, 930, 1002] {
+                if ui.scale.get().px(x) >= width {
+                    continue;
                 }
-                assert!(!ui.confirming.get() && !ui.running.get());
+                for double in [false, true] {
+                    click(&ui, x, 1, 0, false);
+                    assert_eq!(ui.indices(), [1], "{x} at {dpi}");
+                    assert_eq!(ui.sidebar.has_preview(), open);
+                    assert_eq!(client(ui.list).right, width);
+                    assert_eq!(ui.layout.get().columns, columns);
+                    assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
+                    click(&ui, x, 1, 0, double);
+                    assert!(ui.indices().is_empty(), "{x} at {dpi}, double={double}");
+                    assert_eq!(ui.sidebar.visible(), open);
+                    assert!(!ui.sidebar.has_preview());
+                    assert_eq!(client(ui.list).right, width);
+                    for id in [UNINSTALL, SCAN, FORCE, DETAILS, FOLDER] {
+                        assert_eq!(unsafe { IsWindowEnabled(ui.button(id)) }, 0, "{id}");
+                    }
+                    assert!(!ui.confirming.get() && !ui.running.get());
+                }
             }
         }
         unsafe { DestroyWindow(ui.hwnd) };
@@ -89,9 +105,8 @@ fn empty_area_search_decoration_and_keyboard_are_predictable() {
         |m| m.replace(examples().into_iter().take(3).collect()),
         false,
     );
-    ui.sidebar.collapsed.set(false);
     click(&ui, 100, 1, 0, false);
-    assert!(ui.sidebar.visible());
+    assert!(ui.sidebar.has_preview());
     for (x, y, keys) in [
         (-1, 5, 0),
         (5, -1, 0),
@@ -103,7 +118,7 @@ fn empty_area_search_decoration_and_keyboard_are_predictable() {
     }
     send(ui.list, WM_LBUTTONDOWN, 1, point(33, 250));
     assert_eq!(ui.selection_count(), 0);
-    assert!(!ui.sidebar.visible());
+    assert!(ui.sidebar.visible() && !ui.sidebar.has_preview());
     let key = |vk: u16, lp| {
         ui.shortcut(&MSG {
             hwnd: ui.list,
@@ -239,36 +254,109 @@ fn fast_second_click_operates_reversible_toolbar_controls() {
     };
     press(SELECT_ALL, WM_LBUTTONDOWN);
     assert_eq!(ui.selection_count(), 18);
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(PATHS)) }, 0);
+    press(PATHS, WM_LBUTTONDOWN);
+    assert!(!ui.sidebar.visible());
+    assert_eq!(ui.selection_count(), 18);
     press(SELECT_ALL, WM_LBUTTONDBLCLK);
     assert_eq!(ui.selection_count(), 0);
     assert_eq!((ui.anchor(), ui.focused()), (None, None));
-    ui.select(Some(1));
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(PATHS)) }, 0);
     press(PATHS, WM_LBUTTONDOWN);
-    assert!(ui.sidebar.visible());
+    assert!(ui.sidebar.visible() && !ui.sidebar.has_preview());
     press(PATHS, WM_LBUTTONDBLCLK);
     assert!(!ui.sidebar.visible());
     unsafe { DestroyWindow(ui.hwnd) };
 }
 
 #[test]
-fn opening_preview_keeps_a_fast_second_click_inside_the_list() {
+fn right_click_keeps_the_last_partial_row_and_headers_in_place() {
+    // Observe the real button-up -> WM_CONTEXTMENU route without showing a
+    // blocking system menu or executing any command.
+    thread_local! { static MENUS: Cell<u32> = const { Cell::new(0) }; }
+    unsafe extern "system" fn observe(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        list: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_CONTEXTMENU && wp == list {
+            MENUS.with(|n| n.set(n.get() + 1));
+            return 0;
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+    }
     let ui = window(96);
-    ui.sidebar.collapsed.set(false);
-    let full = client(ui.list).right;
-    click(&ui, 930, 1, 0, false);
-    assert_eq!(ui.indices(), [1]);
-    assert_eq!(client(ui.list).right, full);
-    click(&ui, 930, 1, 0, true);
-    send(ui.hwnd, WM_TIMER, CLICK_TIMER, 0);
-    assert_eq!(ui.selection_count(), 0);
+    assert_ne!(
+        unsafe { SetWindowSubclass(ui.hwnd, Some(observe), ui.list as usize, 0) },
+        0
+    );
+    let narrow = client(ui.list).right;
+    for open in [true, false] {
+        if !open {
+            ui.handle_command(HIDE_PATHS);
+            assert!(client(ui.list).right > narrow);
+        }
+        let viewport = client(ui.list);
+        let columns = ui.layout.get().columns;
+        let p = POINT {
+            x: viewport.right - 1,
+            y: viewport.bottom - 1,
+        };
+        let row = ui.hit_row(p).unwrap();
+        assert!(ui.bounds(row).unwrap().bottom > viewport.bottom);
+        let before = MENUS.get();
+        send(ui.list, WM_RBUTTONDOWN, MK_RBUTTON as _, point(p.x, p.y));
+        assert_eq!(ui.indices(), [row]);
+        assert_eq!(ui.hit_row(p), Some(row));
+        assert_eq!(ui.sidebar.has_preview(), open);
+        assert_eq!(MENUS.get(), before);
+        send(ui.list, WM_RBUTTONUP, 0, point(p.x, p.y));
+        assert_eq!(MENUS.get(), before + 1);
+        assert_eq!(client(ui.list).right, viewport.right);
+        assert_eq!(ui.layout.get().columns, columns);
+        let selected = ui.entry().unwrap();
+        ui.handle_command(FIRST_COL);
+        assert_eq!(ui.entry(), Some(selected));
+        assert_eq!(ui.sidebar.visible(), open);
+        assert_eq!(ui.sidebar.has_preview(), open);
+        assert_eq!(ui.layout.get().columns, columns);
+        ui.select(None);
+        ui.scroll_to_top(0);
+    }
+    unsafe { DestroyWindow(ui.hwnd) };
+}
+
+#[test]
+fn right_click_preserves_multi_selection_and_the_sidebar_setting() {
+    let ui = window(144);
+    let press = |msg| send(ui.list, msg, MK_RBUTTON as _, point(90, 10));
+    for msg in [WM_RBUTTONDOWN, WM_RBUTTONDBLCLK] {
+        press(msg);
+        assert_eq!(ui.indices(), [0]);
+        assert!(ui.sidebar.has_preview());
+        if msg == WM_RBUTTONDOWN {
+            click(&ui, 100, 1, 0, false);
+        } else {
+            send(ui.list, WM_KEYDOWN, VK_DOWN as _, 1);
+        }
+        assert_eq!(ui.indices(), [1]);
+        assert!(ui.sidebar.has_preview());
+        click(&ui, 22, 0, 0, false);
+        press(msg);
+        assert_eq!(ui.indices(), [0, 1]);
+        assert!(ui.sidebar.visible() && !ui.sidebar.has_preview());
+        ui.select(None);
+    }
+    press(WM_RBUTTONDOWN);
+    ui.handle_command(PATHS);
+    assert!(!ui.sidebar.visible() && !ui.sidebar.has_preview());
+    click(&ui, 100, 1, 0, false);
     assert!(!ui.sidebar.visible());
-    click(&ui, 930, 1, 0, false);
-    send(ui.hwnd, WM_TIMER, CLICK_TIMER, 0);
-    assert!(ui.sidebar.visible());
-    assert!(client(ui.list).right < full);
-    click(&ui, 120, 1, 0, false);
-    assert_eq!(ui.selection_count(), 0);
-    assert!(!ui.sidebar.visible());
+    ui.handle_command(PATHS);
+    assert!(ui.sidebar.visible() && ui.sidebar.has_preview());
     unsafe { DestroyWindow(ui.hwnd) };
 }
 

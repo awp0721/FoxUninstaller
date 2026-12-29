@@ -45,6 +45,56 @@ fn sidebar_with_paths() -> Rc<Ui> {
 }
 
 #[test]
+fn cached_paths_move_with_the_panel_and_stop_accepting_actions_on_close() {
+    let ui = sidebar_with_paths();
+    let folder = ui.selected_folder().unwrap();
+    for dark in [false, true] {
+        ui.choose_theme(Some(dark));
+        ui.handle_command(HIDE_PATHS);
+        ui.configure_motion(Some(true));
+        ui.handle_command(PATHS);
+        assert!(ui.motion.panel() < 0.5 && ui.motion.paths() < 0.5);
+        assert_eq!(ui.selected_folder().as_ref(), Some(&folder));
+        ui.panel_frame_at(120);
+        let partial = ui.layout.get().panel;
+        let full_width = Layout::panel_width(ui.scale.get(), partial.right);
+        assert!(partial.right - partial.left < full_width);
+        let mut list = RECT::default();
+        unsafe { GetWindowRect(ui.sidebar.list.get(), &mut list) };
+        assert_eq!(list.right - list.left, full_width - 1);
+        capture(
+            &ui,
+            if dark {
+                "sidebar-opening-dark"
+            } else {
+                "sidebar-opening"
+            },
+        );
+        ui.configure_motion(Some(false));
+        assert_eq!((ui.motion.panel(), ui.motion.paths()), (1.0, 1.0));
+        assert_eq!(ui.selected_folder().as_ref(), Some(&folder));
+        assert_eq!(ui.layout.get().panel.left, partial.right - full_width);
+        ui.configure_motion(Some(true));
+        ui.handle_command(HIDE_PATHS);
+        assert!(ui.sidebar.closing.borrow().is_some());
+        assert!(ui.selected_folder().is_none() && ui.selected_policy().is_none());
+        ui.panel_frame_at(80);
+        capture(
+            &ui,
+            if dark {
+                "sidebar-closing-dark"
+            } else {
+                "sidebar-closing"
+            },
+        );
+        ui.configure_motion(Some(false));
+        assert!(ui.sidebar.closing.borrow().is_none());
+        assert_eq!(ui.layout.get().list.right, partial.right);
+    }
+    unsafe { DestroyWindow(ui.hwnd) };
+}
+
+#[test]
 fn clicking_blank_space_does_not_switch_the_path_for_keep() {
     let ui = sidebar_with_paths();
     let list = ui.sidebar.list.get();
@@ -120,7 +170,18 @@ fn lazy_worker_and_latest_selection_only() {
     let items = [one, two].map(catalog::Item::new);
     ui.update_model(|m| m.replace(items.into()), false);
     let side = &ui.sidebar;
-    assert!(!side.visible() && !side.scheduled.get());
+    let width = ui.layout.get().list.right;
+    assert!(width < client(ui.hwnd).right);
+    assert!(side.visible() && !side.has_preview() && !side.scheduled.get());
+    ui.select_all(false);
+    assert_eq!(ui.selection_count(), 2);
+    assert_ne!(unsafe { IsWindowEnabled(ui.button(PATHS)) }, 0);
+    send(ui.button(PATHS), BM_CLICK, 0, 0);
+    assert!(!side.visible() && !side.has_preview());
+    assert_eq!(ui.layout.get().list.right, client(ui.hwnd).right);
+    ui.handle_command(PATHS);
+    assert!(side.visible() && !side.has_preview() && !side.scheduled.get());
+    assert_eq!(ui.layout.get().list.right, width);
     assert!(side.worker.borrow().is_none() && side.entries.borrow().is_none());
     assert!(side.list.get().is_null());
     ui.select(Some(0));
@@ -153,14 +214,17 @@ fn lazy_worker_and_latest_selection_only() {
     assert!(!side.paths.borrow().as_ref().unwrap().stale);
     assert!(side.paths.borrow().as_ref().unwrap().paths.is_empty());
     ui.toggle(0);
-    assert!(!side.visible());
+    assert!(side.visible() && !side.has_preview() && !side.scheduled.get());
+    assert_eq!(ui.layout.get().list.right, width);
+    assert!(side.paths.borrow().is_none());
     ui.select(Some(1));
     assert!(
         !side.scheduled.get(),
         "cached selection must avoid another scan"
     );
     ui.refresh();
-    assert!(!side.visible() && !side.scheduled.get());
+    assert!(side.visible() && !side.has_preview() && !side.scheduled.get());
+    assert_eq!(ui.layout.get().list.right, width);
     unsafe {
         DestroyWindow(ui.hwnd);
     }
@@ -304,7 +368,12 @@ fn complete_partial_and_stale_sizes_preserve_selection_and_registration() {
     place(ui.hwnd, rect(0, 0, 1510, 990));
     ui.relayout();
     capture(&ui, "sidebar-dpi");
+    let width = ui.layout.get().list.right;
     ui.select(None);
+    assert!(side.visible() && !side.has_preview());
+    assert_eq!(ui.layout.get().list.right, width);
+    assert!(ui.selected_folder().is_none() && ui.selected_policy().is_none());
+    ui.handle_command(HIDE_PATHS);
     assert!(!side.visible());
     assert_eq!(ui.layout.get().list.right, client(ui.hwnd).right);
     unsafe {

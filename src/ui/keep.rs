@@ -74,7 +74,7 @@ impl Ui {
 
     fn keep_changed(&self) {
         let count = self.keep.borrow().paths().len();
-        if self.sidebar.visible() && !self.sidebar.list.get().is_null() {
+        if self.sidebar.has_preview() && !self.sidebar.list.get().is_null() {
             self.path_selected();
             invalidate(self.sidebar.list.get());
         }
