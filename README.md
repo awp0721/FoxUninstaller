@@ -243,9 +243,9 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 .\scripts\release.ps1
 ```
 
-脚本将通过检查的 EXE 复制到 `dist\FoxUninstaller.exe`。加 `-Versioned` 可改为输出到对应版本的子目录，例如 `dist\v0.6.0\FoxUninstaller.exe`。对单文件运行 `--check` 跳过提权请求，在内存中绘制首次加载画面和软件列表，并检查窗口与图标资源。返回码 0 表示通过。
+脚本将通过检查的 EXE 复制到 `dist\FoxUninstaller.exe`。加 `-Versioned` 可改为输出到对应版本的子目录，例如 `dist\v0.6.1\FoxUninstaller.exe`。对单文件运行 `--check` 跳过提权请求，在内存中绘制首次加载画面和软件列表，并检查窗口与图标资源。返回码 0 表示通过。
 
-发布前建议在交互式 Windows 桌面上运行 `.\scripts\release.ps1 -TestLaunch`。它会用 `--no-elevate` 显示真实窗口，等列表加载完毕，验证搜索、清空搜索、点软件行和复选框选中再取消、滚动到末页再返回、查看回执、安装对比、反查随机测试路径、查看所选软件的空间账本和正常退出。只需复测已构建的程序时，可运行 `.\scripts\test-launch.ps1 -TestSelection -TestComparison -TestReceipts -TestLookup -TestLedger`。使用版本子目录时加 `-Path .\dist\v0.6.0\FoxUninstaller.exe`。该检查只操作它自己启动的窗口，不保存清单或空间记录、不复制回执，也不执行卸载或恢复。
+发布前建议在交互式 Windows 桌面上运行 `.\scripts\release.ps1 -TestLaunch`。它会用 `--no-elevate` 显示真实窗口，等列表加载完毕，验证搜索、清空搜索、点软件行和复选框选中再取消、滚动到末页再返回、查看回执、安装对比、反查随机测试路径、查看所选软件的空间账本和正常退出。只需复测已构建的程序时，可运行 `.\scripts\test-launch.ps1 -TestSelection -TestComparison -TestReceipts -TestLookup -TestLedger`。使用版本子目录时加 `-Path .\dist\v0.6.1\FoxUninstaller.exe`。该检查只操作它自己启动的窗口，不保存清单或空间记录、不复制回执，也不执行卸载或恢复。
 
 测试对真实卸载信息只读。写入测试使用项目 `target` 下的独立目录和以随机标识命名的临时 HKCU 注册表项，进程测试只启动测试程序自身作为模拟卸载器。目录链接测试可使用 Windows PowerShell 在测试目录中建立联接。可选的全列表只读检查仅打印汇总数字。
 
