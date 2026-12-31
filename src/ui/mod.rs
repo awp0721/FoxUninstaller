@@ -2,6 +2,7 @@
 mod access;
 mod actions;
 mod activity;
+mod analysis;
 mod comparison;
 mod folders;
 mod keep;
@@ -16,6 +17,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod tracking;
 mod updates;
 
 use crate::{
@@ -96,6 +98,10 @@ const MOTION_SYSTEM: u32 = 145;
 const MOTION_ON: u32 = 146;
 const MOTION_OFF: u32 = 147;
 const LEDGER: u32 = 148;
+const LAST_ANALYSIS: u32 = 149;
+const TRACK: u32 = 150;
+const CANCEL_TRACK: u32 = 151;
+const CLEAR_TRACK: u32 = 152;
 const FIRST_COL: u32 = 120;
 const LAST_COL: u32 = 124;
 const DATA_READY: u32 = WM_APP + 1;
@@ -171,13 +177,19 @@ enum Event {
         Option<Result<Box<compare::Report>, String>>,
     ),
     Baseline(Result<Option<usize>, String>),
+    Tracking(
+        cleanup::tracking::Action,
+        Result<Box<cleanup::tracking::Book>, String>,
+    ),
     Images(u64, Vec<(usize, native::Icon)>),
     Paths(u64, Arc<cleanup::Preview>),
     Estimate(u64, Option<cleanup::Estimate>),
     GameFolder(u32, Box<Entry>, Option<std::path::PathBuf>),
+    MeasuringBefore,
+    Prepared(Option<Arc<cleanup::analysis::Baseline>>),
     WaitingForChildren,
     Finished(batch::Outcome),
-    Matches(cleanup::Mode, cleanup::Scan, Option<receipts::Receipt>),
+    Matches(cleanup::Mode, Box<cleanup::Scan>, Option<receipts::Receipt>),
     Activity(Box<activity::Message>),
     Update(updates::Message),
 }
@@ -214,6 +226,7 @@ struct Ui {
     resolving_game: Cell<bool>,
     preference: Cell<Option<bool>>,
     queue: RefCell<batch::Queue>,
+    analysis: analysis::Session,
     last_removed: RefCell<Vec<Entry>>,
     last_catalog: RefCell<Arc<Vec<Entry>>>,
     status: RefCell<String>,
@@ -419,6 +432,7 @@ impl Ui {
             resolving_game: Cell::default(),
             preference: Cell::default(),
             queue: RefCell::default(),
+            analysis: analysis::Session::default(),
             last_removed: RefCell::default(),
             last_catalog: RefCell::default(),
             status: RefCell::default(),
@@ -693,6 +707,7 @@ impl Ui {
                 self.handle_command(PATHS)
             }
             VK_D if ctrl => self.handle_command(COMPARE),
+            VK_T if ctrl => self.handle_command(TRACK),
             VK_S if ctrl => self.handle_command(LEDGER),
             VK_H if ctrl => self.handle_command(RECEIPTS),
             VK_L if ctrl => self.handle_command(LOOKUP),
@@ -1111,6 +1126,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DESTROY => {
+                ui.analysis.cancel();
                 ui.placement.save(hwnd);
                 ui.sidebar.cancel(hwnd);
                 ui.generation.fetch_add(1, Ordering::Relaxed);

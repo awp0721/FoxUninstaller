@@ -1,4 +1,4 @@
-use super::draw::{PROGRAM, RELATED, change_ink, stacked};
+use super::draw::{change_ink, stacked};
 use super::*;
 
 impl Window {
@@ -88,7 +88,7 @@ impl Window {
                         stacked(&c, rect(x, y + p(41), meter, p(5)), line.amount, m.view.max);
                         tx += meter + p(10);
                     }
-                    let delta = if m.old.is_some() {
+                    let delta = if m.old().is_some() {
                         line.amount
                             .delta()
                             .map(delta_text)
@@ -116,55 +116,42 @@ impl Window {
                         DT_RIGHT,
                     );
                 } else {
-                    let Some(line) = self.selection(APPS).and_then(|i| m.view.lines.get(i)) else {
+                    let Some(detail) = m.panel.get(index) else {
                         return;
                     };
-                    let row = &m.rows[line.row];
-                    let Some(&j) = line.folders.get(index) else {
-                        return;
-                    };
-                    let folder = &row.folders[j];
-                    let ink = match folder.kind {
-                        Kind::Program => PROGRAM,
-                        Kind::Related => RELATED,
-                        Kind::Shared => MUTED,
-                    };
+                    let ink = detail.ink;
                     let x = p(18);
                     c.round(rect(x, y + p(16), p(8), p(8)), p(5), ink, ink);
-                    let label = format!("{}   ·   {}:", kind_label(folder.kind), folder.drive());
-                    let size = folder_size(folder);
-                    let room = right - x - p(19) - c.width(&size, &f.regular);
+                    let label = &detail.title;
+                    let size = &detail.size;
+                    let room = right - x - p(19) - c.width(size, &f.regular);
                     c.text(
-                        &label,
+                        label,
                         rect(x + p(15), y + p(7), room, p(24)),
                         &f.regular,
                         ink,
                         DT_LEFT,
                     );
                     c.text(
-                        &size,
+                        size,
                         rect(x + p(105), y + p(7), right - x - p(105), p(24)),
                         &f.regular,
-                        if folder.bytes().is_some() {
-                            TEXT
-                        } else {
-                            MUTED
-                        },
+                        if detail.bytes.is_some() { TEXT } else { MUTED },
                         DT_RIGHT,
                     );
-                    let delta = folder
-                        .bytes()
-                        .zip(m.previous(&self.all[row.index], folder))
-                        .map(|(n, b)| i128::from(n) - i128::from(b));
-                    let diff = delta.map(delta_text).unwrap_or_default();
+                    let delta = detail.delta;
+                    let diff = if m.tab == Tab::Children && m.old().is_some() && delta.is_none() {
+                        "暂无可比".into()
+                    } else {
+                        delta.map(delta_text).unwrap_or_default()
+                    };
                     let dw = if diff.is_empty() {
                         0
                     } else {
                         c.width(&diff, &f.small) + p(12)
                     };
-                    let path = short_path(&folder.path);
                     c.text(
-                        &path,
+                        &detail.caption,
                         rect(x, y + p(29), right - x - dw, p(23)),
                         &f.small,
                         SOFT,
@@ -180,8 +167,13 @@ impl Window {
                 }
                 c.fill(rect(p(16), r.bottom - 1, r.right - p(30), 1), LINE);
             }
-            SIZE | GROWTH => {
-                let active = m.filter.growth == (d.CtlID == GROWTH);
+            SIZE | GROWTH | ROOTS | CHILDREN | TREND => {
+                let active = match d.CtlID {
+                    ROOTS => m.tab == Tab::Folders,
+                    CHILDREN => m.tab == Tab::Children,
+                    TREND => m.tab == Tab::Trend,
+                    _ => m.filter.growth == (d.CtlID == GROWTH),
+                };
                 let ink = if !enabled {
                     FAINT
                 } else if active || hot {
@@ -251,7 +243,7 @@ impl Window {
                     )
                 };
                 c.round(r, p(11), bg, border);
-                if d.CtlID == DRIVE {
+                if matches!(d.CtlID, DRIVE | PERIOD | LEADERS) {
                     c.text(
                         &label,
                         rect(0, 0, r.right - p(16), r.bottom),
@@ -277,7 +269,7 @@ impl Window {
     }
 }
 
-fn short_path(path: &str) -> String {
+pub(super) fn short_path(path: &str) -> String {
     if let Some((offset, _)) = path.rmatch_indices('\\').nth(2)
         && offset > 2
     {

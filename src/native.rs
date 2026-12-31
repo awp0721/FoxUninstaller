@@ -113,7 +113,7 @@ pub fn confirm(parent: HWND, entry: &Entry, plan: &Plan, caution: &str) -> bool 
     };
     let header = wide(&format!("卸载「{}」？", entry.name));
     let content = wide(&format!(
-        "将启动该软件登记的卸载程序。请先保存工作，并核对程序路径。{}{caution}",
+        "确认后先记录卸载前的状态，再启动该软件登记的卸载程序。准备阶段可以取消。请先保存工作并核对程序路径。{}{caution}",
         if entry.source.user {
             ""
         } else {

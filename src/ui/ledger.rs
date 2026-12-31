@@ -2,6 +2,7 @@
 mod draw;
 mod jobs;
 mod model;
+mod panel;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -11,13 +12,14 @@ use crate::{
     catalog::byte_size,
     cleanup::{
         Estimate,
-        space::{self, Baseline, Folder, Kind, Usage},
+        space::{self, Baseline, Folder, History, Kind, Period, Usage},
     },
     local,
 };
 use comparison::field;
 use jobs::{Phase, Worker};
 use model::{Filter, Model, delta_text, folder_size, kind_label};
+use panel::{Detail, Item as DetailItem, Tab};
 
 const CLASS_NAME: *const u16 = w!("FoxUninstaller.Space.1");
 const DRIVE: u32 = 401;
@@ -34,9 +36,14 @@ const FIND: u32 = 411;
 const LOCATE: u32 = 412;
 const CHECK: u32 = 413;
 const CLOSE: u32 = 414;
-const IDS: [u32; 14] = [
-    DRIVE, CROSS, AGAIN, SIZE, GROWTH, APPS, FOLDERS, INFO, FIND, RECORD, FORGET, LOCATE, CHECK,
-    CLOSE,
+const PERIOD: u32 = 415;
+const ROOTS: u32 = 416;
+const CHILDREN: u32 = 417;
+const TREND: u32 = 418;
+const LEADERS: u32 = 419;
+const IDS: [u32; 19] = [
+    DRIVE, CROSS, AGAIN, SIZE, GROWTH, LEADERS, APPS, ROOTS, CHILDREN, TREND, FOLDERS, INFO, FIND,
+    RECORD, PERIOD, FORGET, LOCATE, CHECK, CLOSE,
 ];
 
 pub(super) struct Cache {
@@ -44,6 +51,8 @@ pub(super) struct Cache {
     rows: Vec<Usage>,
     time: String,
     filter: Filter,
+    tab: Tab,
+    period: Period,
 }
 
 struct Window {
@@ -216,14 +225,18 @@ impl Window {
         if self.indices.is_empty() || cached.is_some() {
             {
                 let mut m = self.model.borrow_mut();
-                m.load(Baseline::load(local::KEY));
+                m.load(History::load(local::KEY));
+                m.time = local::timestamp();
                 if let Some(cache) = cached {
                     m.rows = cache.rows;
                     m.time = cache.time;
                     m.filter = cache.filter;
+                    m.period = cache.period;
+                    m.tab = cache.tab;
                 }
             }
             self.phase.set(Phase::Done);
+            self.layout();
             self.rebuild(false);
         } else {
             self.start();
@@ -247,6 +260,8 @@ impl Window {
                 rows: m.rows,
                 time: m.time,
                 filter: m.filter,
+                period: m.period,
+                tab: m.tab,
             })));
         }
         action
@@ -265,8 +280,8 @@ impl Window {
                 id == CHECK,
             )),
             FIND => {
-                let folder = &row.folders[*line.folders.get(self.selection(FOLDERS)?)?];
-                Some(Action::Lookup(folder.path.clone()))
+                let detail = m.panel.get(self.selection(FOLDERS)?)?;
+                Some(Action::Lookup(detail.item.path(row)?))
             }
             _ => None,
         }
@@ -329,8 +344,7 @@ impl Window {
         let prev = if preserve { self.selected_row() } else { None };
         let folder = prev.and_then(|row| {
             let m = self.model.borrow();
-            let line = m.view.lines.get(self.selection(APPS)?)?;
-            Some((row, *line.folders.get(self.selection(FOLDERS)?)?))
+            Some((row, m.panel.get(self.selection(FOLDERS)?)?.item))
         });
         self.model.borrow_mut().rebuild(&self.all);
         let m = self.model.borrow();
@@ -358,24 +372,24 @@ impl Window {
         self.update_folders(folder);
     }
 
-    fn update_folders(&self, previous: Option<(usize, usize)>) {
+    fn update_folders(&self, previous: Option<(usize, DetailItem)>) {
+        let selected = self.selection(APPS);
+        let panel = self.model.borrow().build_panel(&self.all, selected);
+        self.model.borrow_mut().panel = panel;
         let m = self.model.borrow();
-        let line = self.selection(APPS).and_then(|i| m.view.lines.get(i));
-        let pos = line
+        let pos = selected
+            .and_then(|i| m.view.lines.get(i))
             .and_then(|line| {
-                line.folders
+                m.panel
                     .iter()
-                    .position(|&j| Some((line.row, j)) == previous)
+                    .position(|d| Some((line.row, d.item)) == previous)
             })
             .unwrap_or(0);
         self.fill(
             FOLDERS,
-            line.into_iter().flat_map(|l| {
-                let row = &m.rows[l.row];
-                l.folders.iter().map(|&j| {
-                    let f = &row.folders[j];
-                    format!("{}  {}  {}", kind_label(f.kind), folder_size(f), f.path)
-                })
+            m.panel.iter().map(|d| {
+                let change = d.delta.map(delta_text).unwrap_or_default();
+                format!("{}  {}  {}  {change}", d.title, d.caption, d.size)
             }),
             pos,
         );
@@ -387,11 +401,7 @@ impl Window {
         let m = self.model.borrow();
         let text = if let Some(line) = self.selection(APPS).and_then(|i| m.view.lines.get(i)) {
             let row = &m.rows[line.row];
-            let folder = self
-                .selection(FOLDERS)
-                .and_then(|pos| line.folders.get(pos))
-                .copied();
-            m.details(&self.all[row.index], row, folder)
+            m.details(&self.all[row.index], line, self.selection(FOLDERS))
         } else if self.phase.get().running() && self.indices.len() == 1 {
             "正在单独统计这款软件。大目录可能需要一些时间，可以随时停止。".into()
         } else if self.phase.get().running() {
@@ -417,14 +427,20 @@ impl Window {
                 AGAIN => !self.indices.is_empty(),
                 DRIVE => !m.view.drives.is_empty() || m.filter.drive.is_some(),
                 CROSS => !m.rows.is_empty() || m.filter.cross,
-                GROWTH => m.old.is_some(),
+                GROWTH => m.old().is_some(),
+                LEADERS => !self.phase.get().running() && m.view.amount.counted > 0,
+                PERIOD => !self.phase.get().running() && m.old().is_some(),
+                FIND if m.tab == Tab::Trend => self.chosen_time().is_some(),
                 RECORD => {
                     self.phase.get() == Phase::Done
                         && m.load_error.is_none()
+                        && !m.saved()
+                        && !m.outdated()
                         && m.view.amount.counted > 0
                 }
                 FORGET => {
-                    !self.phase.get().running() && (m.old.is_some() || m.load_error.is_some())
+                    !self.phase.get().running()
+                        && (!m.history.records.is_empty() || m.load_error.is_some())
                 }
                 FIND | LOCATE | CHECK => self.action(id).is_some(),
                 _ => true,
@@ -435,7 +451,7 @@ impl Window {
                     SetFocus(self.get(CLOSE));
                 }
                 EnableWindow(target, on as i32);
-                if matches!(id, DRIVE | AGAIN | CROSS | RECORD) {
+                if matches!(id, DRIVE | AGAIN | CROSS | RECORD | PERIOD | FIND | LEADERS) {
                     SetWindowTextW(target, wide(&self.label(id)).as_ptr());
                 }
             }
@@ -486,50 +502,111 @@ impl Window {
         self.rebuild(false);
     }
 
+    fn switch_tab(&self, tab: Tab) {
+        self.manual.set(true);
+        self.model.borrow_mut().tab = tab;
+        self.layout();
+        self.update_folders(None);
+    }
+
+    fn chosen_time(&self) -> Option<String> {
+        let m = self.model.borrow();
+        let d = m.panel.get(self.selection(FOLDERS)?)?;
+        let DetailItem::Sample(Some(i)) = d.item else {
+            return None;
+        };
+        d.bytes?;
+        Some(m.history.records.get(i)?.time.clone())
+    }
+
+    fn compare(&self, period: Period) {
+        self.manual.set(true);
+        {
+            let mut m = self.model.borrow_mut();
+            m.period = period;
+            m.filter.growth = true;
+        }
+        self.rebuild(true);
+    }
+
+    fn periods(&self) {
+        let menu = actions::Menu::new();
+        let mut choices = Vec::new();
+        {
+            let m = self.model.borrow();
+            let mut add = |p: Period, text: String| {
+                let flags = if p == m.period { MF_CHECKED } else { 0 };
+                choices.push(p);
+                menu.add(choices.len() as u32, &text, flags);
+            };
+            add(Period::Last, "上一次记录".into());
+            for days in [7, 30, 90] {
+                let period = Period::Days(days);
+                if let Some(i) = m.history.basis(&m.time, &period) {
+                    add(
+                        period,
+                        format!("近 {days} 天　从 {} 起", m.history.records[i].time),
+                    );
+                } else {
+                    menu.add(0, &format!("近 {days} 天　没有记录"), MF_GRAYED);
+                }
+            }
+            menu.add(0, "", MF_SEPARATOR);
+            for record in m.history.earlier(&m.time).iter().rev() {
+                add(
+                    Period::Saved(record.time.clone()),
+                    format!("{}　{} 个目录", record.time, record.count()),
+                );
+            }
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.get(PERIOD), &mut r) };
+        let id = menu.show(
+            self.hwnd,
+            POINT {
+                x: r.left,
+                y: r.bottom,
+            },
+            false,
+        );
+        if id > 0
+            && let Some(p) = choices.into_iter().nth(id as usize - 1)
+        {
+            self.compare(p);
+        }
+    }
+
     fn record(&self, clear: bool) {
         let result = if clear {
             if !native::approve(
                 self.hwnd,
-                "清除空间记录？",
-                "仅删除本账户保存的一份空间记录。当前统计、安装对比和卸载回执都会保留。",
+                "清除全部空间记录？",
+                "将删除本账户保存的全部空间历史。当前统计、安装对比和卸载回执都会保留。",
                 "清除记录",
             ) {
                 return;
             }
-            Baseline::clear(local::KEY).map(|_| None)
+            History::clear(local::KEY)
         } else {
-            let (snapshot, prior) = {
+            let snapshot = {
                 let m = self.model.borrow();
-                (
-                    Baseline::from_scan(m.time.clone(), &self.all, &m.rows),
-                    m.old.as_ref().map(|b| (b.time.clone(), b.count())),
-                )
+                Baseline::from_scan(m.time.clone(), &self.all, &m.rows)
             };
-            let action = if prior.is_some() {
-                "替换记录"
-            } else {
-                "记录本次"
-            };
-            let warning = prior
-                .map(|(t, n)| {
-                    format!(
-                        "将替换 {t} 的记录（{n} 个目录）。未纳入本次记录的目录将失去对比依据。\n\n"
-                    )
-                })
-                .unwrap_or_default();
             let message = format!(
-                "{warning}保存本次统计中所有磁盘的 {} 个完整目录，包含软件登记标识、路径、目录标识、类型、大小及时间。磁盘和跨盘筛选不会缩小保存范围。\n\n仅在本机使用当前 Windows 账户加密保存一份，下次统计时可对比增长。",
-                snapshot.count()
+                "记录本次统计中所有磁盘的 {} 个完整目录，包含软件登记标识、路径、类型、目录标识、大小和时间，以及每个目录下最多 {} 个一级子目录的名称、标识和大小。磁盘和跨盘筛选不影响记录范围。\n\n仅在本机用当前 Windows 账户加密保存，最多 {} 次、合计 1 MiB，超出时淘汰最早的整次记录。",
+                snapshot.count(),
+                space::CHILD_LIMIT,
+                space::RETAIN
             );
-            if !native::approve(self.hwnd, "将本次统计用于下次对比？", &message, action)
+            if !native::approve(self.hwnd, "添加一条空间记录？", &message, "记录本次")
             {
                 return;
             }
-            snapshot.save(local::KEY).map(|_| Some(snapshot))
+            History::append(local::KEY, snapshot)
         };
         match result {
-            Ok(value) => {
-                self.model.borrow_mut().load(Ok(value));
+            Ok(history) => {
+                self.model.borrow_mut().load(Ok(history));
                 self.rebuild(true);
             }
             Err(error) => native::notice(self.hwnd, "空间记录未更改", &error, true),
@@ -547,6 +624,17 @@ impl Window {
         }
         match id {
             DRIVE => self.drives(),
+            LEADERS => self.leaders(),
+            PERIOD => self.periods(),
+            ROOTS => self.switch_tab(Tab::Folders),
+            CHILDREN => self.switch_tab(Tab::Children),
+            TREND => self.switch_tab(Tab::Trend),
+            FIND if self.model.borrow().tab == Tab::Trend => {
+                if let Some(time) = self.chosen_time() {
+                    self.switch_tab(Tab::Folders);
+                    self.compare(Period::Saved(time));
+                }
+            }
             SIZE | GROWTH | CROSS => {
                 {
                     let mut m = self.model.borrow_mut();

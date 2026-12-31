@@ -51,7 +51,9 @@ impl Dialog {
         let x = r.right - p(22 + 85 + 10);
         let y = r.bottom - p(54);
         let left = x - p(126);
-        place(self.get(LOCATE), rect(left, y, p(126), p(35)));
+        if self.view.link_label().is_some() {
+            place(self.get(LOCATE), rect(left, y, p(126), p(35)));
+        }
         if self.view == View::Lookup {
             self.layout_query(r);
         }
@@ -70,16 +72,16 @@ impl Dialog {
     fn change_badge(&self, c: &Canvas, f: &Fonts, kind: &str, area: RECT) -> i32 {
         let p = |n| self.scale.get().px(n);
         let (bg, ink) = match kind {
-            "新增" | "常规卸载" | "文件引用" | "安装位置" | "已核验" => {
+            "确认缺失" | "新增" | "常规卸载" | "文件引用" | "安装位置" | "已核验" => {
                 (rgb(0xe2f4f1), rgb(0x236c62))
             }
-            "版本变化" | "批量卸载" | "包含登记" | "卸载回执" => {
+            "软件" | "仅后检出" | "版本变化" | "批量卸载" | "包含登记" | "卸载回执" => {
                 (rgb(0xeae8fa), rgb(0x6155a3))
             }
-            "信息变化" | "重新扫描" | "目录内" | "同目录" => {
+            "总览" | "仍检出" | "信息变化" | "重新扫描" | "目录内" | "同目录" => {
                 (rgb(0xe9f0ff), rgb(0x345da8))
             }
-            "已移除" | "强制隔离" | "同名线索" | "需核对" => {
+            "有变化" | "待核实" | "已移除" | "强制隔离" | "同名线索" | "需核对" => {
                 (rgb(0xfcede6), rgb(0xb33b2c))
             }
             _ => (rgb(0xe9edf4), rgb(0x4a587a)),
@@ -107,14 +109,14 @@ impl Dialog {
             for &(name, count) in row.metrics.iter().rev() {
                 let text = format!("{name}  {count}");
                 let width = c.width(&text, &f.regular) + p(22);
-                if x - width < p(135) {
+                if x - width < p(44) + c.width(&self.title, &f.heading) {
                     break;
                 }
                 let area = rect(x - width, p(15), width, p(27));
                 let (bg, ink) = match name {
                     "待核实" | "未完成" => (rgb(0xfcede6), rgb(0xb33b2c)),
-                    "已恢复" | "已保留" => (rgb(0xe2f4f1), rgb(0x236c62)),
-                    "已隔离" => (WARM, ACCENT),
+                    "已恢复" | "已保留" | "确认缺失" => (rgb(0xe2f4f1), rgb(0x236c62)),
+                    "已隔离" | "有变化" => (WARM, ACCENT),
                     _ => (PALE, SOFT),
                 };
                 c.round(area, p(10), bg, bg);
@@ -145,6 +147,8 @@ impl Dialog {
             "仅显示本次隔离项，恢复需确认"
         } else if receipt {
             "本次没有可关联的隔离项"
+        } else if self.view == View::Tracking {
+            "仅记录变化，不运行安装程序"
         } else if self.has_targets() && self.change_target().is_none() {
             "此项无法在当前列表中定位"
         } else {
@@ -211,6 +215,53 @@ mod tests {
     use crate::ui::tests::capture_window;
 
     use crate::ui::comparison::sample_view;
+
+    #[test]
+    fn tracking_history_is_read_only_and_separate_from_recording() {
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let mut rows = crate::ui::tracking::overview(&cleanup::tracking::Book::default());
+        assert!(rows[0].detail.contains("开始追踪"));
+        rows.insert(
+            1,
+            Row::change("测试安装".into(), "仅记录\n2 处变化\n明细".into(), true),
+        );
+        let d = Dialog::create(
+            &ui,
+            "智能安装追踪",
+            "查看明细",
+            rows,
+            Some("开始追踪"),
+            View::Tracking,
+        )
+        .unwrap();
+        assert!(!d.has_checks() && d.selected().is_empty());
+        assert_eq!(d.link_text(), "查看明细");
+        d.command(LOCATE);
+        d.command(PURGE);
+        assert_eq!(d.result.get(), 0);
+        send(d.get(ROWS), LB_SETCURSEL, 1, 0);
+        d.command(LOCATE);
+        assert_eq!(d.result.get(), LOCATE);
+        assert_eq!(d.change_target(), Some(1));
+        drop(d);
+        let d = Dialog::create(
+            &ui,
+            "安装变化明细",
+            "本次变化",
+            vec![Row::info("测试".into(), "仅记录\n只读\n安装前后".into())],
+            None,
+            View::Analysis,
+        )
+        .unwrap();
+        d.command(ACCEPT);
+        d.command(PURGE);
+        assert_eq!(d.result.get(), 0);
+        drop(d);
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
 
     #[test]
     fn receipt_navigation_never_checks_or_applies_recovery_items() {

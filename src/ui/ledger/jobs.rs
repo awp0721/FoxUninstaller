@@ -28,7 +28,7 @@ impl Phase {
 }
 
 enum Reply {
-    Baseline(Result<Option<Baseline>, String>),
+    History(Result<History, String>),
     Step(space::Progress),
     Finished(bool, String),
 }
@@ -54,7 +54,7 @@ impl Worker {
                         continue;
                     }
                     let started = Instant::now();
-                    let _ = out.send((id, Reply::Baseline(Baseline::load(local::KEY))));
+                    let _ = out.send((id, Reply::History(History::load(local::KEY))));
                     let cancelled = || obsolete() || started.elapsed() >= MAX_RUNTIME;
                     let done = space::scan(&all, &indices, &cancelled, |step| {
                         let _ = out.send((id, Reply::Step(step)));
@@ -89,7 +89,10 @@ impl Window {
             let mut m = self.model.borrow_mut();
             *m = Model {
                 filter: m.filter,
-                old: m.old.take(),
+                history: std::mem::take(&mut m.history),
+                period: std::mem::take(&mut m.period),
+                time: local::timestamp(),
+                tab: m.tab,
                 ..Default::default()
             };
         }
@@ -155,7 +158,7 @@ impl Window {
                     continue;
                 }
                 match reply {
-                    Reply::Baseline(result) => {
+                    Reply::History(result) => {
                         m.load(result);
                         changed = true;
                     }
@@ -191,11 +194,12 @@ impl Window {
 }
 
 impl Model {
-    pub(super) fn load(&mut self, value: Result<Option<Baseline>, String>) {
-        self.old = None;
+    pub(super) fn load(&mut self, value: Result<History, String>) {
+        self.history = History::default();
+        self.basis = None;
         self.load_error = None;
         match value {
-            Ok(baseline) => self.old = baseline,
+            Ok(history) => self.history = history,
             Err(error) => self.load_error = Some(error),
         }
     }

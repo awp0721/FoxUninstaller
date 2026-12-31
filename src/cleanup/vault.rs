@@ -2,7 +2,7 @@
 //! Publish and flush the receipt before the move. Deleted or unreadable receipts never
 //! authorize a restore or purge. Backups themselves remain on their original volume.
 use super::{
-    KeyPath, Record, Stamp, Target, files, is_isolated,
+    Contents, KeyPath, Record, Stamp, Target, files, is_isolated,
     rules::{self, Roots},
 };
 use std::{
@@ -22,8 +22,54 @@ fn protect(bytes: Vec<u8>, seal: bool) -> io::Result<Vec<u8>> {
     crate::local::protect(bytes, seal, MAX)
 }
 fn encode(r: &Record) -> io::Result<Vec<u8>> {
+    let encoded;
     let (kind, user, view, path) = match &r.target {
         Target::Folder(p) => ("folder", false, 0, p.to_str().ok_or_else(invalid)?),
+        Target::VerifiedFolder(p, contents) => {
+            let (kind, user) = match contents {
+                Contents::Cache => ("privateFolder", true),
+                Contents::Child => ("storageChild", true),
+                Contents::Menu => ("menuFolder", false),
+                Contents::Vacated => ("vacatedMenu", true),
+                Contents::VacatedPublic => ("vacatedPublicMenu", false),
+                Contents::Empty => ("emptyProduct", false),
+            };
+            (kind, user, 0, p.to_str().ok_or_else(invalid)?)
+        }
+        Target::Shortcut(p) => ("shortcut", false, 0, p.to_str().ok_or_else(invalid)?),
+        Target::UninstallLink(p) => ("uninstallLink", false, 0, p.to_str().ok_or_else(invalid)?),
+        Target::Retired(link) => {
+            encoded = format!(
+                "{}\t{}\t{:08x}",
+                link.path.to_str().ok_or_else(invalid)?,
+                link.program.to_str().ok_or_else(invalid)?,
+                link.volume
+            );
+            ("retiredLink", false, 0, encoded.as_str())
+        }
+        Target::StartupLink(p) => ("startupLink", false, 0, p.to_str().ok_or_else(invalid)?),
+        Target::Run(v) => ("runValue", v.user, v.view, v.name.as_str()),
+        Target::Task(path) => ("task", false, 0, path.as_str()),
+        Target::Service(unit) => {
+            encoded = format!(
+                "{}\t{}",
+                unit.name,
+                unit.image.to_str().ok_or_else(invalid)?
+            );
+            ("manualService", false, 0, encoded.as_str())
+        }
+        Target::Binding(b) => {
+            encoded = b.encode();
+            ("binding", b.user, b.view, encoded.as_str())
+        }
+        Target::VerifiedKey(k) if rules::app_path(k) && !r.stamp.is_digest() => {
+            ("appPath", k.user, k.view, k.path.as_str())
+        }
+        Target::VerifiedKey(k) => ("leaf", k.user, k.view, k.path.as_str()),
+        Target::Install(s) => {
+            encoded = s.encode();
+            ("installPaths", s.key.user, s.key.view, encoded.as_str())
+        }
         Target::Key(k) => (
             if k.registration { "uninstall" } else { "key" },
             k.user,
@@ -67,6 +113,128 @@ fn decode(buf: Vec<u8>, id: &str, roots: &Roots) -> io::Result<Record> {
     let user = user.parse::<bool>().map_err(|_| invalid())?;
     let view = view.parse::<u32>().map_err(|_| invalid())?;
     let target = match *kind {
+        "binding" if *rev == "0" && super::digest(identity) => Target::Binding(
+            super::deep::components::Binding::decode(user, view, path).ok_or_else(invalid)?,
+        ),
+        "manualService" if !user && view == 0 && *rev == "0" && super::digest(identity) => {
+            let (name, image) = path.split_once('\t').ok_or_else(invalid)?;
+            let unit = super::deep::services::Unit {
+                name: name.into(),
+                image: image.into(),
+            };
+            if !unit.valid() {
+                return Err(invalid());
+            }
+            Target::Service(unit)
+        }
+        "task"
+            if !user
+                && view == 0
+                && *rev == "0"
+                && super::digest(identity)
+                && super::deep::tasks::valid_path(path) =>
+        {
+            Target::Task((*path).to_owned())
+        }
+        "runValue" if *rev == "0" && super::digest(identity) => {
+            let value = super::keys::RunValue {
+                user,
+                view,
+                name: (*path).to_owned(),
+            };
+            if !value.valid() {
+                return Err(invalid());
+            }
+            Target::Run(value)
+        }
+        "shortcut" | "uninstallLink" | "startupLink" | "retiredLink"
+            if !user
+                && view == 0
+                && identity.split_at_checked(40).is_some_and(|(file, hash)| {
+                    file.bytes().all(|b| b.is_ascii_hexdigit()) && super::digest(hash)
+                }) =>
+        {
+            match *kind {
+                "shortcut" if roots.valid_shortcut(Path::new(path), false) => {
+                    Target::Shortcut(PathBuf::from(path))
+                }
+                "uninstallLink" if roots.valid_shortcut(Path::new(path), false) => {
+                    Target::UninstallLink(PathBuf::from(path))
+                }
+                "retiredLink" => {
+                    let (original, rest) = path.split_once('\t').ok_or_else(invalid)?;
+                    let (program, serial) = rest.split_once('\t').ok_or_else(invalid)?;
+                    if serial.len() != 8 || !serial.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(invalid());
+                    }
+                    let link = super::deep::retired::Link {
+                        path: original.into(),
+                        program: program.into(),
+                        volume: u32::from_str_radix(serial, 16).map_err(|_| invalid())?,
+                    };
+                    if !link.valid(roots) {
+                        return Err(invalid());
+                    }
+                    Target::Retired(Box::new(link))
+                }
+                "startupLink" if roots.valid_startup_link(Path::new(path)) => {
+                    Target::StartupLink(PathBuf::from(path))
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        "installPaths" if super::digest(identity) => Target::Install(Box::new(
+            super::deep::settings::Install::decode(user, view, path).ok_or_else(invalid)?,
+        )),
+        "leaf" | "appPath" => {
+            let k = KeyPath {
+                user,
+                view,
+                path: (*path).to_owned(),
+                registration: false,
+            };
+            let valid = if *kind == "appPath" {
+                rules::app_path(&k)
+                    && view == k.physical_view()
+                    && super::keys::alias_parts(identity).is_some()
+            } else {
+                rules::valid_leaf(&k) && super::digest(identity)
+            };
+            if !valid {
+                return Err(invalid());
+            }
+            Target::VerifiedKey(k)
+        }
+        "privateFolder" | "storageChild" | "menuFolder" | "vacatedMenu" | "vacatedPublicMenu"
+        | "emptyProduct"
+            if view == 0
+                && identity.split_at_checked(40).is_some_and(|(dir, hash)| {
+                    dir.bytes().all(|b| b.is_ascii_hexdigit()) && super::digest(hash)
+                }) =>
+        {
+            let dir = Path::new(path);
+            let contents = match *kind {
+                "privateFolder" if user && roots.valid_private_folder(dir) => Contents::Cache,
+                "storageChild" if user && roots.valid_data_child(dir) => Contents::Child,
+                "menuFolder" if !user && roots.valid_menu_folder(dir) => Contents::Menu,
+                "vacatedMenu"
+                    if user
+                        && roots.valid_menu_folder(dir)
+                        && roots
+                            .shortcuts
+                            .iter()
+                            .any(|r| r.menu && r.user && dir.parent() == Some(r.dir.as_path())) =>
+                {
+                    Contents::Vacated
+                }
+                "vacatedPublicMenu" if !user && roots.valid_public_menu(dir) => {
+                    Contents::VacatedPublic
+                }
+                "emptyProduct" if !user && roots.valid_empty_folder(dir) => Contents::Empty,
+                _ => return Err(invalid()),
+            };
+            Target::VerifiedFolder(dir.to_owned(), contents)
+        }
         "folder"
             if roots.valid_folder(Path::new(path))
                 && !user
@@ -112,6 +280,40 @@ pub struct Vault {
     _pins: Vec<File>,
 }
 impl Vault {
+    // Never leave a renamed link in a startup folder. The vault already holds
+    // non-delete-sharing handles to its full directory chain.
+    pub(super) fn change_startup(
+        &self,
+        original: &Path,
+        id: &str,
+        stamp: &Stamp,
+        roots: &Roots,
+        undo: bool,
+        purge: bool,
+    ) -> io::Result<()> {
+        if !is_isolated(id)
+            || !roots.valid_startup_link(original)
+            || roots
+                .startup
+                .iter()
+                .any(|p| rules::below(p, &rules::reference_path(&self.dir)))
+        {
+            return Err(invalid());
+        }
+        let _pins = if purge {
+            Vec::new()
+        } else {
+            files::parents(original)?
+        };
+        files::move_link(original, &self.dir.join(id), stamp, undo, purge)
+    }
+    pub(super) fn startup_exists(&self, id: &str) -> io::Result<()> {
+        if !is_isolated(id) {
+            return Err(invalid());
+        }
+        fs::symlink_metadata(self.dir.join(id)).map(|_| ())
+    }
+
     pub fn system(create: bool) -> io::Result<Self> {
         let root = rules::local().ok_or_else(invalid)?;
         Self::open(&root.join("FoxUninstaller").join("Recovery"), create)

@@ -111,6 +111,7 @@ fn only_known_roots_admit_exact_name_clues_and_components_stay_read_only() {
     let apps = [component, app("Studio 2.0 (x64)", "")];
     let roots = Roots {
         folders: vec![(r"D:\Vendor".into(), true)],
+        ..Roots::default()
     };
     let check = |q| find(Path::new(q), &apps, &roots, Ok(None), &|| false);
     let r = check(r"D:\Vendor\Studio\settings.json");

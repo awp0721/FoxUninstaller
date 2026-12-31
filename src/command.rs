@@ -48,7 +48,7 @@ pub fn local_drive(path: &Path) -> bool {
     matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6)
 }
 
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 38
         && bytes[0] == b'{'
@@ -101,7 +101,7 @@ fn msi_argument(s: &str) -> Option<&str> {
     None
 }
 
-fn split_command(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_command(s: &str) -> Option<(&str, &str)> {
     if let Some(rest) = s.strip_prefix('"') {
         let (exe, args) = rest.split_once('"')?;
         if exe.is_empty() || (!args.is_empty() && !args.starts_with(char::is_whitespace)) {

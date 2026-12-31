@@ -145,6 +145,10 @@ impl Ui {
                         self.show_comparison(result);
                     }
                 }
+                Event::Tracking(action, result) => {
+                    self.worker_done();
+                    self.tracking_finished(action, result);
+                }
                 Event::Baseline(result) => {
                     self.worker_done();
                     self.baseline_finished(result);
@@ -171,6 +175,10 @@ impl Ui {
                     }
                 }
                 Event::Update(message) => self.update_event(message),
+                Event::MeasuringBefore if self.analysis.preparing() => {
+                    self.note("智能卸载分析　正在估算安装目录占用，尚未启动卸载器…".into());
+                }
+                Event::Prepared(baseline) => self.begin_prepared(baseline),
                 Event::WaitingForChildren => {
                     self.queue.borrow_mut().wait_for_children();
                     self.note(self.queue.borrow().progress());
@@ -181,7 +189,7 @@ impl Ui {
                 }
                 Event::Matches(mode, result, receipt) => {
                     self.worker_done();
-                    self.review_scan(mode, result, receipt);
+                    self.review_scan(mode, *result, receipt);
                 }
                 Event::Activity(message) => {
                     self.worker_done();
@@ -265,7 +273,9 @@ impl Ui {
                 EnableWindow(button, on as i32);
             }
         }
-        let label = if stop {
+        let label = if stop && self.analysis.preparing() {
+            w!("取消准备")
+        } else if stop {
             w!("停止队列")
         } else if count > 1 {
             w!("批量卸载")
@@ -341,10 +351,22 @@ impl Ui {
             return;
         }
         let before = self.scan_catalog(mode);
+        let baseline = self.analysis.baseline(mode);
+        let keep = self.keep.borrow().clone();
         self.work(
-            "正在检查软件目录和注册表…",
+            if baseline.is_some() {
+                "智能卸载分析　正在复查残留并对比卸载前后的变化…"
+            } else {
+                "正在深度检查目录、注册表、服务和快捷方式…"
+            },
             false,
-            move || Event::Matches(mode, cleanup::scan(&entries, mode, &before), receipt),
+            move || {
+                let scan = match baseline {
+                    Some(base) => cleanup::analysis::after(&base, &entries, &before, &keep),
+                    None => cleanup::scan(&entries, mode, &before),
+                };
+                Event::Matches(mode, Box::new(scan), receipt)
+            },
         );
     }
     fn review_scan(
@@ -354,14 +376,35 @@ impl Ui {
         receipt: Option<receipts::Receipt>,
     ) {
         use cleanup::Mode::*;
-        let count = result.items.len() + result.shared.len();
+        let deep = result.deep.findings.len();
+        let count = result.items.len() + result.shared.len() + deep;
         let skipped = if result.skipped > 0 {
             format!(" 已跳过 {} 项。", result.skipped)
         } else {
             String::new()
         };
+        let warning = if mode == Preview {
+            result.deep.preview_warning(self.access.elevated)
+        } else {
+            result.deep.warning()
+        };
+        let skipped = format!("{skipped}{warning}");
+        if mode == After
+            && let Some(report) = result.analysis.as_ref()
+        {
+            self.analysis.remember(report.clone());
+            if !self.show_analysis(report, count > 0) {
+                if let Some(mut receipt) = receipt {
+                    receipt.scan(&result, &self.keep.borrow(), &[], true);
+                    self.save_receipt(receipt);
+                }
+                return;
+            }
+        }
         let (rows, selectable) = self.scan_rows(&result, mode);
         if mode == After
+            && result.analysis.is_none()
+            && deep == 0
             && selectable == 0
             && let Some(mut receipt) = receipt
         {
@@ -371,7 +414,7 @@ impl Ui {
         }
         if count == 0 {
             let text = format!(
-                "已检查可访问的专属目录和软件注册表项。共享目录、系统路径和不确定的匹配会被跳过。{skipped}"
+                "已深度检查可访问的目录、注册表、服务、驱动、启动项、计划任务和快捷方式。未找到符合条件的项目。{skipped}"
             );
             native::notice(self.hwnd, "未找到可处理的匹配项", &text, false);
             return;
@@ -379,35 +422,38 @@ impl Ui {
         let (title, hint, primary) = match mode {
             Preview => (
                 "卸载预检",
-                "勾选要保留的路径。仅影响卸载狐本次运行期间的隔离操作，厂商卸载器仍可能删除数据。请先备份重要文件。",
+                "勾选要保留的路径。只读线索和受保护项无法隔离。保留清单仅约束卸载狐，厂商卸载器仍可能删除数据。",
                 "清理时保留",
             ),
             After => (
                 "卸载后残留",
-                "勾选需要隔离的项目。灰色项会跳过。请核对个人设置和用户数据，隔离后可在恢复中心撤销。",
+                "「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",
                 "隔离所选",
             ),
             Force => (
                 "强制卸载",
-                "不运行原卸载器。请先退出软件，勾选专属目录或卸载登记。仅隔离登记不会移除程序文件。",
+                "不运行原卸载器。请先退出软件，核对深度匹配和其他项目后逐项勾选。仅隔离登记不会移除程序文件。",
                 "继续强制卸载",
             ),
         };
         let primary = (selectable > 0).then_some(primary);
         let hint = if selectable == 0 {
-            "没有可选项。选择一行查看原因，已保留的路径可在菜单的「本次保留清单」中管理。"
+            "以下项目仅供核对，无法隔离。选择一行查看路径和原因。"
         } else {
             hint
         };
-        let pick = self.review(
-            &format!("{title}   ·   {count} 项   ·   可选 {selectable} 项"),
-            &format!("{hint}{skipped}"),
+        let pick = self.inspect_scan(
+            mode,
+            &format!(
+                "{title}   ·   可选 {selectable} 项   ·   只读 {} 项",
+                count - selectable
+            ),
+            &format!("{skipped}{hint}"),
             rows,
             primary,
-            false,
         );
         let selected = pick.map_or_else(Vec::new, |choice| choice.indices);
-        let chosen: Vec<_> = selected
+        let mut chosen: Vec<_> = selected
             .iter()
             .filter_map(|&idx| result.items.get(idx).cloned())
             .collect();
@@ -418,6 +464,7 @@ impl Ui {
             return;
         }
         let Some(mut receipt) = receipt else { return };
+        cleanup::group_menus(&mut chosen);
         let confirmed = if chosen.is_empty() {
             false
         } else {
@@ -425,11 +472,56 @@ impl Ui {
             let only_registration = chosen.iter().all(cleanup::Candidate::registration);
             let retains_registration =
                 mode == Force && !chosen.iter().any(cleanup::Candidate::registration);
-            let (title, message, action) = if only_registration {
+            let (title, message, action) = if chosen.iter().any(cleanup::Candidate::service) {
+                (
+                    format!("隔离所选 {n} 项？影响所有用户"),
+                    "服务或驱动仅从手动启动改为禁用，不删除登记或文件。其他勾选项也会隔离，计划任务仅停用。请确认这些项目没有其他用途。可在「恢复中心」撤销。",
+                    "确认隔离",
+                )
+            } else if chosen.iter().any(cleanup::Candidate::program_setting) {
+                let scope = if chosen.iter().any(cleanup::Candidate::all_users) {
+                    "影响所有用户"
+                } else {
+                    "含兼容性设置或显示缓存"
+                };
+                (
+                    format!("隔离所选 {n} 项？{scope}"),
+                    "只移出对应程序的兼容性设置或显示缓存。配对的显示名和发布者会一起备份。其他勾选项也会隔离，计划任务仅停用。可在「恢复中心」撤销。",
+                    "确认隔离",
+                )
+            } else if chosen.iter().any(cleanup::Candidate::binding) {
+                let scope = if chosen.iter().any(cleanup::Candidate::all_users) {
+                    "影响所有用户"
+                } else {
+                    "含组件或文件关联"
+                };
+                (
+                    format!("隔离所选 {n} 项？{scope}"),
+                    "组件和文件关联只隔离选中的登记值，不改默认打开方式或删除 DLL。其他所选项目也会隔离，计划任务仅停用。可在「恢复中心」撤销。",
+                    "确认隔离",
+                )
+            } else if chosen.iter().any(cleanup::Candidate::autostart) {
+                let scope = if chosen.iter().any(cleanup::Candidate::all_users) {
+                    "影响所有用户"
+                } else {
+                    "含自动启动项目"
+                };
+                (
+                    format!("隔离所选 {n} 项？{scope}"),
+                    "所选启动项会移出自动启动位置，计划任务仅停用，不终止进程。其他已选文件和设置也会隔离。可在「恢复中心」撤销。",
+                    "确认隔离",
+                )
+            } else if only_registration {
                 (
                     "只隔离这条卸载登记？".into(),
                     "该条目会从软件列表中消失。程序文件和用户数据都会保留，软件仍可能运行。可以在「恢复中心」还原登记。",
                     "仅隔离登记",
+                )
+            } else if chosen.iter().all(cleanup::Candidate::deep_match) {
+                (
+                    format!("隔离这 {n} 个深度匹配项？"),
+                    "隔离所选项目可能影响软件设置或启动。不会改动快捷方式指向的程序。可在「恢复中心」撤销。",
+                    "确认隔离",
                 )
             } else if retains_registration {
                 (
@@ -444,11 +536,35 @@ impl Ui {
                     } else {
                         format!("隔离这 {n} 个残留项？")
                     },
-                    "所选目录及全部内容、注册表项将原地改名，可能包含个人设置和存档。隔离不会立即释放磁盘空间。可到「恢复中心」恢复或永久清理。",
+                    "所选目录及全部内容、注册表项或快捷方式将原地改名，可能包含个人设置和存档。隔离不会立即释放磁盘空间。可到「恢复中心」恢复或永久清理。",
                     "确认隔离",
                 )
             };
-            native::approve(self.hwnd, &title, message, action)
+            let mut message = message.to_owned();
+            if chosen.iter().any(cleanup::Candidate::install_pair) {
+                message.push_str(
+                    "\n安装路径值会成对备份并移出，仅处理 Path 和 Path64，保留同一键下的其他设置。",
+                );
+            }
+            if chosen.iter().any(cleanup::Candidate::machine_registration) {
+                message.push_str("\n所选全机注册表登记会影响所有用户。");
+            }
+            if chosen.iter().any(cleanup::Candidate::empty_product_folder) {
+                message.push_str("\n所选的空产品数据目录位于公共位置，影响所有用户。");
+            }
+            if chosen.iter().any(cleanup::Candidate::public_shortcut) {
+                message.push_str(
+                    "\n公共桌面或开始菜单的失效快捷方式影响所有账户。只隔离勾选的入口，保留原目录。",
+                );
+            }
+            if chosen.iter().any(cleanup::Candidate::public_menu_folder) {
+                message
+                    .push_str("\n所选公共菜单目录影响所有账户。仅在仍为空且原产品未重装时隔离。");
+            }
+            if chosen.iter().any(cleanup::Candidate::menu_folder) {
+                message.push_str("\n所选开始菜单目录包含其中的全部快捷方式，每个目录只隔离一次。");
+            }
+            native::approve(self.hwnd, &title, &message, action)
         };
         if !confirmed && mode == Force {
             return; // No vendor uninstall and no confirmed isolation.
@@ -457,10 +573,17 @@ impl Ui {
         receipt.scan(&result, &keep, &selected, !confirmed);
         if confirmed {
             let before = self.scan_catalog(mode);
+            let baseline = self.analysis.baseline(mode);
             let store = self.history.clone();
             self.sidebar.awaiting_refresh.set(true);
             self.work("正在隔离所选项目…", true, move || {
-                receipt.isolation(cleanup::isolate(chosen, mode, &keep, &before));
+                receipt.isolation(cleanup::isolate(
+                    chosen,
+                    mode,
+                    &keep,
+                    &before,
+                    baseline.as_deref(),
+                ));
                 activity::record(&store, receipt)
             });
         } else {
@@ -512,7 +635,7 @@ impl Ui {
         };
         let choice = self.review(
             "确认批量卸载",
-            hint,
+            &format!("确认后先记录整批软件的卸载前状态。{hint}"),
             rows,
             (enabled > 0).then_some("开始卸载"),
             false,
@@ -563,16 +686,18 @@ impl Ui {
                 );
             }
         }
-        self.queue.replace(queue);
-        self.running.set(true);
-        self.next_uninstall();
+        self.prepare_uninstall(queue, chosen);
     }
     pub(super) fn stop_queue(&self) {
         if !self.queue.borrow().can_stop() {
             return;
         }
         self.queue.borrow_mut().stop();
-        self.note(self.queue.borrow().progress());
+        if self.analysis.cancel() {
+            self.note("正在取消准备，未启动卸载器…".into());
+        } else {
+            self.note(self.queue.borrow().progress());
+        }
         self.actions();
     }
     pub(super) fn next_uninstall(&self) {
@@ -585,7 +710,7 @@ impl Ui {
         self.actions();
         let result = (|| -> Result<(), batch::Outcome> {
             // The modal loop and each external uninstaller can both change later entries.
-            if !registry::unchanged(&entry) {
+            if !self.analysis.recorded(&entry) || !registry::unchanged(&entry) {
                 return Err(batch::Outcome::Failed(
                     "卸载登记发生变化，请刷新后重新核对。".into(),
                 ));
@@ -622,6 +747,7 @@ impl Ui {
         self.worker_done();
         let n = queue.removed.len();
         let receipt = receipts::Receipt::from_queue(&queue);
+        self.analysis.finish(n > 0 || !queue.deferred.is_empty());
         if n > 0 || !queue.deferred.is_empty() {
             // Refresh is disabled throughout the queue. Retain the original
             // catalog even when F5 replaces the live list before a rescan.
@@ -670,6 +796,15 @@ impl Ui {
         menu.add(LEDGER, "空间账本…\tCtrl+S", idle);
         menu.add(LOOKUP, "路径反查…\tCtrl+L", idle);
         menu.add(RECEIPTS, "卸载回执…\tCtrl+H", idle);
+        menu.add(
+            LAST_ANALYSIS,
+            "查看上次卸载分析…",
+            if self.idle() && self.analysis.last().is_some() {
+                0
+            } else {
+                MF_GRAYED
+            },
+        );
         let flags = if self.model.borrow().show_components {
             MF_CHECKED
         } else {
@@ -690,6 +825,9 @@ impl Ui {
             },
         );
         menu.line();
+        menu.add(TRACK, "智能安装追踪…\tCtrl+T", idle);
+        menu.add(CANCEL_TRACK, "取消本次安装追踪…", idle);
+        menu.add(CLEAR_TRACK, "清除安装追踪档案…", idle);
         menu.add(COMPARE, "安装对比…\tCtrl+D", idle);
         menu.add(CLEAR_COMPARISON, "清除安装对比记录…", idle);
         menu.add(CLEAR_RECEIPTS, "清除卸载回执…", idle);
@@ -871,6 +1009,7 @@ impl Ui {
             KEEP_LIST if self.idle() => self.manage_kept(),
             PATHS => self.set_preview_visible(!self.sidebar.visible()),
             HIDE_PATHS => self.set_preview_visible(false),
+            TRACK | CANCEL_TRACK | CLEAR_TRACK if self.idle() => self.open_tracking(id),
             COMPARE if self.idle() => self.refresh_list(true),
             LEDGER if self.idle() => self.open_ledger(),
             CLEAR_COMPARISON if self.idle() => self.clear_comparison(),
@@ -885,6 +1024,11 @@ impl Ui {
             ELEVATE => self.open_admin_window(),
             RECOVER | RECEIPTS if self.idle() => self.open_activity(id == RECOVER),
             CLEAR_RECEIPTS if self.idle() => self.clear_receipts(),
+            LAST_ANALYSIS if self.idle() => {
+                if let Some(report) = self.analysis.last() {
+                    self.show_analysis(&report, false);
+                }
+            }
             RESCAN => {
                 let entries = self.last_removed.borrow().clone();
                 self.scan(entries, cleanup::Mode::After);
@@ -959,7 +1103,7 @@ impl Ui {
             ABOUT => native::notice(
                 self.hwnd,
                 &format!("Fox Uninstaller  {}", env!("CARGO_PKG_VERSION")),
-                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + L　路径反查，也可直接拖入文件或文件夹\nCtrl + I　关联路径预览\nCtrl + S　空间账本，统计所选软件或当前列表\nCtrl + D　安装对比\nCtrl + H　卸载回执\nEsc　　　清空搜索或取消选择\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 打开卸载确认\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n再点已选行可取消。勾选多项或用 Ctrl、Shift 多选。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
+                "卸载狐  ·  Windows 桌面软件卸载工具\n\nCtrl + F　搜索软件\nCtrl + L　路径反查，也可直接拖入文件或文件夹\nCtrl + I　关联路径预览\nCtrl + S　空间账本，统计所选软件或当前列表\nCtrl + D　安装对比\nCtrl + T　智能安装追踪\nCtrl + H　卸载回执\nEsc　　　清空搜索或取消选择\nF5　　　 刷新列表\nEnter　　查看所选软件详情\nDelete　 打开卸载确认\nCtrl + A　全选当前列表\n空格　　 切换当前行选择\n\n再点已选行可取消。勾选多项或用 Ctrl、Shift 多选。「卸载预检」可添加本次保留项，仅影响卸载狐的隔离操作。隔离项可从恢复中心撤销。系统组件只供查看。",
                 false,
             ),
             _ => {}

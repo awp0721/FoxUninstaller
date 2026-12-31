@@ -12,18 +12,25 @@ use lookup::{INPUT, LOOKUP_READY, MEASURE, SEARCH};
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum View {
     Review,
+    Scan(cleanup::Mode),
     Recovery,
     Releases,
     Changes,
+    Tracking,
+    Analysis,
     Lookup,
     Receipts(usize),
 }
 impl View {
     fn split(self) -> bool {
-        matches!(self, Self::Changes | Self::Lookup | Self::Receipts(_))
+        matches!(
+            self,
+            Self::Analysis | Self::Changes | Self::Tracking | Self::Lookup | Self::Receipts(_)
+        )
     }
     fn link_label(self) -> Option<&'static str> {
         match self {
+            Self::Tracking => Some("查看明细"),
             Self::Changes | Self::Lookup => Some("在列表中定位"),
             Self::Receipts(_) => Some("打开恢复中心"),
             Self::Recovery => Some("查看回执"),
@@ -46,21 +53,52 @@ const CANCEL: u32 = 306;
 const LOCATE: u32 = 307;
 const IDS: [u32; 6] = [ROWS, INFO, TOGGLE, ACCEPT, PURGE, CANCEL];
 
+#[derive(Clone, Copy)]
+pub(super) enum Mark {
+    Direct,
+    Verified,
+    Check,
+    Reference,
+    Protect,
+    Kept,
+}
+
+impl Mark {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "登记匹配",
+            Self::Verified => "深度匹配",
+            Self::Check => "谨慎核对",
+            Self::Reference => "只读线索",
+            Self::Protect => "自动保护",
+            Self::Kept => "本次保留",
+        }
+    }
+}
+
 pub struct Row {
+    mark: Option<Mark>,
     pub title: String,
     pub detail: String,
     enabled: bool,
+    restore_only: bool,
     checked: Cell<bool>,
     locatable: bool,
     route: Option<lookup::Route>,
     metrics: Vec<(&'static str, usize)>,
 }
 impl Row {
+    pub(super) fn marked(mut self, mark: Mark) -> Self {
+        self.mark = Some(mark);
+        self
+    }
     pub fn choice(title: String, detail: String, selected: bool) -> Self {
         Self {
+            mark: None,
             title,
             detail,
             enabled: true,
+            restore_only: false,
             checked: Cell::new(selected),
             locatable: false,
             route: None,
@@ -69,9 +107,11 @@ impl Row {
     }
     pub fn info(title: String, detail: String) -> Self {
         Self {
+            mark: None,
             title,
             detail,
             enabled: false,
+            restore_only: false,
             checked: Cell::new(false),
             locatable: false,
             route: None,
@@ -104,6 +144,26 @@ impl Row {
 
     pub fn recovery_item(record: &cleanup::Record, linked: bool) -> Self {
         let mut row = Self::recovery(record.title(), record.detail(), linked);
+        row.restore_only = record.restore_only();
+        if record.private_folder() {
+            row.detail.push_str(
+                "\n恢复和永久清理都会核对目录内的文件。内容已变化时跳过，恢复不会覆盖同名目录。",
+            );
+        } else if record.paired_cache() {
+            row.detail.push_str("\n显示名和发布者一起恢复。任何一项已有新值，都会保留当前缓存和加密备份。永久清理只删除备份。");
+        } else if record.binding() {
+            row.detail.push_str("\n恢复只写回原登记值。原文件重新出现或登记发生变化时跳过。永久清理只删除加密备份。");
+        } else if record.service() {
+            row.detail.push_str(
+                "\n仅恢复为手动启动，不启动服务或加载驱动。配置变更或文件重新出现时跳过。",
+            );
+        } else if record.task() {
+            row.detail
+                .push_str("\n已停用的计划任务。恢复将重新启用原任务，无法永久清理。");
+        } else if record.autostart() {
+            row.detail
+                .push_str("\n恢复后，此项可能在下次登录时自动运行。");
+        }
         if record.is_folder() {
             row.route = Some(lookup::Route::Recovery(Box::new(record.clone())));
         }
@@ -147,7 +207,11 @@ impl Dialog {
         view: View,
     ) -> Result<Box<Self>, String> {
         let s = ui.scale.get();
-        let size = if matches!(view, View::Receipts(_) | View::Lookup) {
+        let size = if view == View::Analysis {
+            (938, 690)
+        } else if matches!(view, View::Scan(_)) {
+            (878, 690)
+        } else if matches!(view, View::Receipts(_) | View::Lookup) {
             (878, 650)
         } else {
             (770, 588)
@@ -251,7 +315,7 @@ impl Dialog {
         }
         show(dialog.get(PURGE), view == View::Recovery);
         show(dialog.get(ACCEPT), primary.is_some());
-        show(dialog.get(TOGGLE), dialog.has_checks());
+        show(dialog.get(TOGGLE), dialog.can_bulk());
         if view.link_label().is_some() {
             show(
                 dialog.get(LOCATE),
@@ -278,7 +342,12 @@ impl Dialog {
                 list,
                 LB_ADDSTRING,
                 0,
-                wide(&format!("{}  {detail}", row.title)).as_ptr() as isize,
+                wide(&format!(
+                    "{}  {}  {detail}",
+                    row.mark.map_or("", Mark::label),
+                    row.title
+                ))
+                .as_ptr() as isize,
             ) < 0
             {
                 return Err("无法显示完整清单，操作已取消。".into());
@@ -297,7 +366,14 @@ impl Dialog {
         unsafe { GetDlgItem(self.hwnd, id as i32) }
     }
     fn has_checks(&self) -> bool {
-        matches!(self.view, View::Review | View::Recovery) && self.primary.is_some()
+        matches!(self.view, View::Review | View::Recovery | View::Scan(_)) && self.primary.is_some()
+    }
+    fn can_bulk(&self) -> bool {
+        self.has_checks()
+            && !matches!(
+                self.view,
+                View::Scan(cleanup::Mode::Force | cleanup::Mode::After)
+            )
     }
     fn rescale(&self, s: Scale) {
         self.scale.set(s);
@@ -332,6 +408,9 @@ impl Dialog {
     }
     fn detail_height(&self, height: i32) -> i32 {
         let s = self.scale.get();
+        if matches!(self.view, View::Scan(_)) {
+            return (height / 4).clamp(s.px(62), s.px(150));
+        }
         let small = height < s.px(460);
         s.px(
             match (self.view == View::Recovery && self.lookup.is_some(), small) {
@@ -427,6 +506,9 @@ impl Dialog {
         }
     }
     fn set_all(&self, checked: bool) {
+        if checked && !self.can_bulk() {
+            return;
+        }
         for row in self.rows.borrow().iter() {
             row.checked.set(row.enabled && checked);
         }
@@ -473,7 +555,7 @@ impl Dialog {
         }
         send(self.get(INFO), EM_SETSEL, 0, 0);
         send(self.get(INFO), EM_SCROLLCARET, 0, 0);
-        if self.view == View::Releases || self.view.link_label().is_some() {
+        if self.view == View::Releases || self.view.split() || self.view.link_label().is_some() {
             self.update_buttons();
             invalidate(self.hwnd);
         }
@@ -497,9 +579,20 @@ impl Dialog {
                     .any(|r| r.enabled && r.checked.get())
             }
     }
+    fn can_purge(&self) -> bool {
+        self.view == View::Recovery
+            && !self
+                .rows
+                .borrow()
+                .iter()
+                .any(|row| row.checked.get() && row.restore_only)
+    }
     fn update_buttons(&self) {
         let enabled = self.can_accept();
-        if self.has_checks() {
+        if self.has_checks() && !self.can_bulk() {
+            invalidate(self.hwnd);
+        }
+        if self.can_bulk() {
             let (checked, total) = self.check_counts();
             let button = self.get(TOGGLE);
             let label = if total > 0 && checked == total {
@@ -522,7 +615,7 @@ impl Dialog {
             unsafe {
                 EnableWindow(
                     self.get(id),
-                    (enabled && (id == ACCEPT || self.view == View::Recovery)) as i32,
+                    (enabled && (id == ACCEPT || self.can_purge())) as i32,
                 );
             }
             invalidate(self.get(id));
@@ -545,10 +638,10 @@ impl Dialog {
                 #[cfg(not(test))]
                 send(edit, WM_COPY, 0, 0);
             }
-            ACCEPT | PURGE if (id != PURGE || self.view == View::Recovery) && self.can_accept() => {
+            ACCEPT | PURGE if (id != PURGE || self.can_purge()) && self.can_accept() => {
                 self.result.set(id)
             }
-            TOGGLE if self.has_checks() => {
+            TOGGLE if self.can_bulk() => {
                 let (checked, total) = self.check_counts();
                 self.set_all(checked < total);
             }
@@ -575,6 +668,11 @@ impl Dialog {
             TEXT,
             DT_LEFT,
         );
+        if matches!(self.view, View::Scan(_)) && c.width(&self.title, &f.heading) + p(155) < w {
+            let badge = rect(w - p(108), p(15), p(86), p(27));
+            c.round(badge, p(10), WARM, WARM);
+            c.text("深度检测", badge, &f.regular, ACCENT, DT_CENTER);
+        }
         let mut hint = rect(p(23), p(49), w - p(46), p(42));
         let wide_hint = wide(&self.hint);
         unsafe {
@@ -605,6 +703,16 @@ impl Dialog {
             PALE,
             LINE,
         );
+        if self.has_checks() && !self.can_bulk() {
+            let (checked, total) = self.check_counts();
+            c.text(
+                &format!("已选 {checked} / {total} 项   ·   请逐项勾选"),
+                rect(p(23), r.bottom - p(54), w - p(275), p(35)),
+                &f.regular,
+                SOFT,
+                DT_LEFT,
+            );
+        }
         if self.primary.is_none() {
             c.text(
                 &format!(
@@ -652,29 +760,53 @@ impl Dialog {
                         MUTED,
                     );
                 }
-                c.checkbox(
-                    rect(0, r.top, p(43), r.bottom - r.top),
-                    s,
-                    &f,
-                    row.checked.get(),
-                    false,
-                    row.enabled,
-                );
-                let area = self.inspect_area(r);
-                end = area.left;
-                c.fill(rect(end, r.top + p(15), 1, r.bottom - r.top - p(30)), LINE);
-                c.text("仅查看", area, &f.regular, SOFT, DT_CENTER);
+                if !row.enabled && matches!(self.view, View::Scan(_)) {
+                    c.fill(rect(p(17), r.top + p(28), p(10), p(2)), MUTED);
+                } else {
+                    c.checkbox(
+                        rect(0, r.top, p(43), r.bottom - r.top),
+                        s,
+                        &f,
+                        row.checked.get(),
+                        false,
+                        row.enabled,
+                    );
+                }
+                if !matches!(self.view, View::Scan(_)) {
+                    let area = self.inspect_area(r);
+                    end = area.left;
+                    c.fill(rect(end, r.top + p(15), 1, r.bottom - r.top - p(30)), LINE);
+                    c.text("仅查看", area, &f.regular, SOFT, DT_CENTER);
+                }
             }
             let fg = if !row.enabled && checks { MUTED } else { TEXT };
+            let mut heading_x = x;
+            if let Some(mark) = row.mark {
+                let badge = rect(x, r.top + p(6), p(66), p(21));
+                let (bg, ink) = match mark {
+                    Mark::Check => (WARM, ACCENT),
+                    Mark::Direct => (PALE, TEXT),
+                    Mark::Verified => (PALE, ACCENT),
+                    Mark::Reference => (PALE, SOFT),
+                    Mark::Protect | Mark::Kept => (LINE, SOFT),
+                };
+                c.round(badge, p(6), bg, bg);
+                c.text(mark.label(), badge, &f.small, ink, DT_CENTER);
+                heading_x += p(76);
+            }
             c.text(
                 &row.title,
-                rect(x, r.top + p(5), end - x - p(12), p(24)),
+                rect(heading_x, r.top + p(5), end - heading_x - p(12), p(24)),
                 &f.bold,
                 fg,
                 DT_LEFT,
             );
             c.text(
-                &row.detail.replace(['\n', '\r'], "  "),
+                &if row.mark.is_some() {
+                    row.detail.lines().next().unwrap_or_default().into()
+                } else {
+                    row.detail.replace(['\n', '\r'], "  ")
+                },
                 rect(x, r.top + p(28), end - x - p(12), p(22)),
                 &f.small,
                 SOFT,
@@ -808,7 +940,7 @@ impl Dialog {
             VK_SPACE if focus == self.get(ROWS) => {
                 self.toggle(send(focus, LB_GETCURSEL, 0, 0) as usize);
             }
-            VK_A if ctrl && focus == self.get(ROWS) && self.has_checks() => {
+            VK_A if ctrl && focus == self.get(ROWS) && self.can_bulk() => {
                 self.set_all(true);
             }
             VK_A if ctrl && focus == self.get(INFO) => {
@@ -900,7 +1032,11 @@ unsafe extern "system" fn list_proc(
                         send(h, LB_SETTOPINDEX, top as usize, 0);
                     }
                     dialog.update_detail();
-                    if PtInRect(&dialog.inspect_area(row), point) == 0 {
+                    let check_hit = match dialog.view {
+                        View::Scan(_) => point.x < dialog.scale.get().px(43),
+                        _ => PtInRect(&dialog.inspect_area(row), point) == 0,
+                    };
+                    if check_hit {
                         dialog.toggle(index);
                     }
                     return 0;
@@ -994,6 +1130,30 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 }
 
 impl Ui {
+    pub(super) fn analysis_review(&self, hint: &str, rows: Vec<Row>, button: Option<&str>) -> bool {
+        self.show_review("智能卸载分析", hint, rows, button, View::Analysis)
+            .is_some()
+    }
+
+    pub(super) fn tracking_review(
+        &self,
+        hint: &str,
+        rows: Vec<Row>,
+        action: &str,
+    ) -> Option<ChangeAction> {
+        let result = self.show_review("智能安装追踪", hint, rows, Some(action), View::Tracking)?;
+        Some(
+            result
+                .link
+                .map(ChangeAction::Locate)
+                .unwrap_or(ChangeAction::Record),
+        )
+    }
+
+    pub(super) fn tracking_details(&self, hint: &str, rows: Vec<Row>) {
+        self.show_review("安装变化明细", hint, rows, None, View::Analysis);
+    }
+
     pub(super) fn change_review(
         &self,
         title: &str,
@@ -1030,6 +1190,17 @@ impl Ui {
     ) -> bool {
         self.show_review(title, hint, rows, action, View::Releases)
             .is_some()
+    }
+
+    pub(super) fn inspect_scan(
+        &self,
+        mode: cleanup::Mode,
+        title: &str,
+        hint: &str,
+        rows: Vec<Row>,
+        primary: Option<&str>,
+    ) -> Option<Choice> {
+        self.show_review(title, hint, rows, primary, View::Scan(mode))
     }
 
     pub(super) fn review(
@@ -1074,6 +1245,78 @@ mod tests {
     use crate::ui::tests::capture_window;
 
     #[test]
+    fn analysis_is_read_only_and_review_still_requires_individual_choices() {
+        use cleanup::{Mode, analysis::example};
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let scan = example();
+        let report = scan.analysis.as_deref().unwrap();
+        for (dark, tag) in [(false, "analysis"), (true, "analysis-dark")] {
+            ui.choose_theme(Some(dark));
+            let rows = crate::ui::analysis::rows(report);
+            assert!(rows[0].detail.contains("174 MB"));
+            assert!(rows[1].detail.contains(r"C:\Program Files\Harbor Mail"));
+            assert!(rows[2].detail.contains("归属依据"));
+            assert!(rows[2].detail.contains("最后修改时间"));
+            assert!(rows[2].detail.contains(r"Harbor Mail\HarborMail.exe"));
+            assert!(rows.iter().all(|r| !r.locatable && !r.enabled));
+            let d = Dialog::create(
+                &ui,
+                "智能卸载分析",
+                "先看变化，再逐项核对归属。此页只读，关闭将保留全部剩余项目。",
+                rows,
+                Some("核对残留"),
+                View::Analysis,
+            )
+            .unwrap();
+            let capture = |name| capture_window(d.hwnd, IDS.into_iter().map(|id| d.get(id)), name);
+            capture(tag);
+            send(d.get(ROWS), LB_SETCURSEL, 2, 0);
+            d.update_detail();
+            if !dark {
+                capture("analysis-evidence");
+            }
+            assert!(!d.has_checks() && !d.can_bulk() && !d.can_purge());
+            d.toggle(2);
+            for id in [TOGGLE, PURGE, LOCATE] {
+                d.command(id);
+            }
+            assert_eq!(d.result.get(), 0);
+            assert!(d.selected().is_empty());
+            d.command(ACCEPT);
+            assert_eq!(d.result.get(), ACCEPT);
+            drop(d);
+            let (rows, n) = ui.scan_rows(&scan, Mode::After);
+            assert_eq!(n, 3);
+            assert!(rows[0].title.contains("有变化"));
+            assert!(rows[0].detail.contains("归属依据") && rows[0].detail.contains("当前账户"));
+            assert!(
+                rows[n..]
+                    .iter()
+                    .all(|r| !r.enabled && r.detail.contains("核对条件"))
+            );
+            let d=Dialog::create(&ui,"卸载后残留   ·   可选 3 项   ·   只读 3 项","「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",rows,Some("隔离所选"),View::Scan(Mode::After)).unwrap();
+            if !dark {
+                capture_window(
+                    d.hwnd,
+                    IDS.into_iter().map(|id| d.get(id)),
+                    "analysis-review",
+                );
+            }
+            assert!(!d.can_bulk());
+            d.command(TOGGLE);
+            d.toggle(n);
+            assert!(d.selected().is_empty());
+            d.toggle(1);
+            assert_eq!(d.selected(), [1]);
+        }
+        assert!(!ui.show_analysis(report, false));
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
+    #[test]
     fn kept_and_shared_rows_stay_out_of_all_actions() {
         let ui = Ui::new().unwrap();
         ui.choose_theme(Some(false));
@@ -1093,13 +1336,13 @@ mod tests {
             let (rows, n) = ui.scan_rows(&scan, mode);
             assert_eq!(n, 1);
             assert_eq!(rows.len(), 3);
-            assert!(rows[0].title.contains("本次保留"));
+            assert!(matches!(rows[0].mark, Some(Mark::Kept)));
             assert!(rows[2].detail.contains("Harbor Calendar"));
             let d = Dialog::create(
                 &ui,
-                "卸载预检   ·   3 项   ·   可选 1 项",
-                "勾选要保留的路径。仅影响卸载狐本次运行期间的隔离操作，厂商卸载器仍可能删除数据。请先备份重要文件。",
-                rows, Some("清理时保留"), View::Review,
+                "卸载预检   ·   可选 1 项   ·   只读 2 项",
+                "勾选要保留的路径。只读线索和受保护项无法隔离。保留清单仅约束卸载狐，厂商卸载器仍可能删除数据。",
+                rows, Some("清理时保留"), View::Scan(mode),
             ).unwrap();
             d.toggle(0);
             d.toggle(2);
@@ -1110,7 +1353,13 @@ mod tests {
                 capture_window(d.hwnd, IDS.into_iter().map(|id| d.get(id)), "preflight");
             }
             d.command(TOGGLE);
-            assert_eq!(d.selected(), [1]);
+            if mode == cleanup::Mode::Preview {
+                assert_eq!(d.selected(), [1]);
+            } else {
+                assert!(d.selected().is_empty());
+                d.toggle(1);
+                assert_eq!(d.selected(), [1]);
+            }
         }
         ui.add_kept(scan.items.iter().filter_map(cleanup::Candidate::keep_path));
         assert_eq!(ui.keep.borrow().paths().len(), 2);
@@ -1123,6 +1372,369 @@ mod tests {
         let (rows, n) = ui.scan_rows(&scan, cleanup::Mode::Force);
         assert_eq!(n, 1);
         assert!(!rows[0].enabled && rows[0].detail.contains(r"Harbor Mail\Profiles"));
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
+    #[test]
+    fn deep_scan_only_verified_matches_offer_actions_and_never_preselect() {
+        use cleanup::{
+            Mode,
+            deep::{Finding, Kind},
+        };
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let mut scan = cleanup::sample_deep_scan();
+        scan.deep.findings = vec![
+            Finding {
+                reference: None,
+                source: crate::catalog::fixture("Harbor Mail", "", "", None, true).source,
+                app:"Harbor Mail".into(), kind:Kind::Service,
+                address:r"HKLM\SYSTEM\CurrentControlSet\Services\HarborSync　·　ImagePath".into(),
+                reason:"C:\\Program Files\\Harbor Mail\\Sync.exe\n其他软件也引用这个位置，无法确认独占。".into(),
+                additional:vec![],protected:true,
+            },
+            Finding {
+                reference: None,
+                source: crate::catalog::fixture("Harbor Mail", "", "", None, true).source,
+                app:"Harbor Mail".into(),kind:Kind::Com,
+                address:r"HKCU\Software\Classes\CLSID\{2D249ACE-16FA-48F0-97AC-2319EADF0831}\InprocServer32  [64 位]".into(),
+                additional:vec![r"HKCU\Software\Classes\CLSID\{6E65241F-A177-4DA1-BA2A-3CA8CF57ADC2}\InprocServer32  [64 位]".into()],
+                reason:"C:\\Program Files\\Harbor Mail\\Extension.dll\n目标文件位于软件登记指向的程序目录内。".into(),protected:false,
+            },
+            Finding {
+                reference: None,
+                source: crate::catalog::fixture("Harbor Mail", "", "", None, true).source,
+                app:"Harbor Mail".into(),kind:Kind::Startup,
+                address:r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run  [64 位]　·　Harbor Mail".into(),
+                additional:vec![],reason:"C:\\Program Files\\Harbor Mail\\Mail.exe\n目标文件与卸载登记中的图标或程序文件路径一致。".into(),
+                protected:false,
+            },
+        ];
+        for mode in [Mode::Preview, Mode::After, Mode::Force] {
+            ui.choose_theme(Some(mode == Mode::Force));
+            let (rows, n) = ui.scan_rows(&scan, mode);
+            assert_eq!(n, 2);
+            assert!(matches!(rows[0].mark, Some(Mark::Verified)) && rows[0].enabled);
+            assert!(rows[0].detail.contains(r"Harbor Mail\HarborMail.exe"));
+            assert!(rows[4].detail.contains("6E65241F"));
+            let d = Dialog::create(&ui,"卸载后残留   ·   可选 2 项   ·   只读 4 项",
+                "「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",
+                rows, Some("隔离所选"),View::Scan(mode)).unwrap();
+            let list = d.get(ROWS);
+            for i in 2..6 {
+                d.toggle(i);
+                send(list, LB_SETCURSEL, i, 0);
+                unsafe {
+                    SetFocus(list);
+                }
+                d.key(&MSG {
+                    hwnd: list,
+                    message: WM_KEYDOWN,
+                    wParam: VK_SPACE as usize,
+                    ..Default::default()
+                });
+                assert!(d.selected().is_empty());
+            }
+            d.command(TOGGLE);
+            d.set_all(true);
+            if mode == Mode::Preview {
+                assert_eq!(d.selected(), [0, 1]);
+                continue;
+            }
+            assert!(d.selected().is_empty());
+            send(list, LB_SETTOPINDEX, 0, 0);
+            send(list, WM_LBUTTONDOWN, 0, (20 << 16) | 140);
+            assert!(d.selected().is_empty());
+            send(list, LB_SETCURSEL, 0, 0);
+            d.update_detail();
+            capture_window(
+                d.hwnd,
+                IDS.into_iter().map(|id| d.get(id)),
+                if mode == Mode::After {
+                    "deep"
+                } else {
+                    "deep-dark"
+                },
+            );
+            let top = send(list, LB_GETTOPINDEX, 0, 0) as usize;
+            send(list, WM_LBUTTONDOWN, 0, (20 << 16) | 22);
+            assert_eq!(d.selected(), [top]);
+            assert!(d.can_accept());
+            d.command(PURGE);
+            assert_eq!(d.result.get(), 0);
+        }
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
+    #[test]
+    fn autostart_selection_and_recovery_never_purge_a_task() {
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let (scan, task) = cleanup::sample_startup();
+        for dark in [false, true] {
+            ui.choose_theme(Some(dark));
+            let mode = cleanup::Mode::After;
+            let (rows, n) = ui.scan_rows(&scan, mode);
+            assert_eq!(n, 3);
+            assert!(
+                rows[..3]
+                    .iter()
+                    .all(|r| r.enabled && matches!(r.mark, Some(Mark::Verified)))
+            );
+            let d = Dialog::create(&ui,"卸载后残留   ·   可选 3 项   ·   只读 3 项",
+                "「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",
+                rows,Some("隔离所选"),View::Scan(mode)).unwrap();
+            d.set_all(true);
+            d.toggle(4);
+            assert!(d.selected().is_empty());
+            send(d.get(ROWS), LB_SETCURSEL, 1, 0);
+            d.update_detail();
+            capture_window(
+                d.hwnd,
+                IDS.into_iter().map(|id| d.get(id)),
+                if dark { "autostart-dark" } else { "autostart" },
+            );
+            d.toggle(1);
+            assert_eq!(d.selected(), [1]);
+        }
+        let rows = vec![
+            Row::recovery_item(&task, false),
+            Row::recovery("测试目录".into(), "example".into(), false),
+        ];
+        let d = Dialog::create(
+            &ui,
+            "恢复中心",
+            "已停用的计划任务仅可恢复。",
+            rows,
+            Some("恢复所选"),
+            View::Recovery,
+        )
+        .unwrap();
+        d.toggle(0);
+        assert!(d.can_accept() && !d.can_purge());
+        d.toggle(1);
+        d.command(PURGE);
+        assert_eq!(d.result.get(), 0);
+        d.toggle(0);
+        assert!(d.can_purge());
+        d.command(PURGE);
+        assert_eq!(d.result.get(), PURGE);
+        drop(d);
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
+    #[test]
+    fn service_entries_require_individual_review_and_restore_only() {
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let (scan, records) = cleanup::sample_services();
+        let mode = cleanup::Mode::After;
+        for dark in [false, true] {
+            ui.choose_theme(Some(dark));
+            let (rows, n) = ui.scan_rows(&scan, mode);
+            assert_eq!(n, 2);
+            assert!(
+                rows[..2]
+                    .iter()
+                    .all(|row| row.enabled && matches!(row.mark, Some(Mark::Verified)))
+            );
+            assert!(
+                rows[2..]
+                    .iter()
+                    .all(|row| !row.enabled && matches!(row.mark, Some(Mark::Protect)))
+            );
+            let d=Dialog::create(&ui,"卸载后残留   ·   可选 2 项   ·   只读 4 项",
+                "「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",
+                rows,Some("隔离所选"),View::Scan(mode)).unwrap();
+            d.set_all(true);
+            d.toggle(2);
+            assert!(d.selected().is_empty());
+            send(d.get(ROWS), LB_SETCURSEL, 1, 0);
+            d.update_detail();
+            capture_window(
+                d.hwnd,
+                IDS.into_iter().map(|id| d.get(id)),
+                if dark { "services-dark" } else { "services" },
+            );
+            d.toggle(1);
+            assert_eq!(d.selected(), [1]);
+        }
+        let rows = records
+            .iter()
+            .map(|r| Row::recovery_item(r, false))
+            .collect();
+        let d = Dialog::create(
+            &ui,
+            "恢复中心",
+            "服务和驱动仅可恢复。",
+            rows,
+            Some("恢复所选"),
+            View::Recovery,
+        )
+        .unwrap();
+        for i in 0..2 {
+            d.toggle(i);
+            assert!(d.can_accept() && !d.can_purge());
+            d.command(PURGE);
+            assert_eq!(d.result.get(), 0);
+            d.toggle(i);
+        }
+        drop(d);
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
+    #[test]
+    fn component_selection_and_recovery_require_explicit_choices() {
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let (scan, records) = cleanup::sample_components();
+        let mode = cleanup::Mode::After;
+        for dark in [false, true] {
+            ui.choose_theme(Some(dark));
+            let (rows, n) = ui.scan_rows(&scan, mode);
+            assert_eq!(n, 3);
+            assert!(
+                rows[..3]
+                    .iter()
+                    .all(|r| r.enabled && matches!(r.mark, Some(Mark::Verified)))
+            );
+            assert!(
+                rows[3..]
+                    .iter()
+                    .all(|r| !r.enabled && matches!(r.mark, Some(Mark::Protect)))
+            );
+            let d = Dialog::create(&ui,"卸载后残留   ·   可选 3 项   ·   只读 3 项",
+                "「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",
+                rows, Some("隔离所选"), View::Scan(mode)).unwrap();
+            assert!(d.selected().is_empty());
+            d.set_all(true);
+            d.toggle(4);
+            assert!(d.selected().is_empty());
+            send(d.get(ROWS), LB_SETCURSEL, 2, 0);
+            d.update_detail();
+            capture_window(
+                d.hwnd,
+                IDS.into_iter().map(|id| d.get(id)),
+                if dark {
+                    "components-dark"
+                } else {
+                    "components"
+                },
+            );
+            d.toggle(2);
+            assert_eq!(d.selected(), [2]);
+        }
+        let rows: Vec<_> = records
+            .iter()
+            .map(|r| Row::recovery_item(r, false))
+            .collect();
+        assert!(rows.iter().all(|r| r.detail.contains("加密备份")));
+        let d = Dialog::create(
+            &ui,
+            "恢复中心",
+            "永久清理只删除这些登记的加密备份。",
+            rows,
+            Some("恢复所选"),
+            View::Recovery,
+        )
+        .unwrap();
+        assert!(d.selected().is_empty());
+        for i in 0..3 {
+            d.toggle(i);
+            assert!(d.can_accept() && d.can_purge());
+            d.toggle(i);
+        }
+        drop(d);
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
+    #[test]
+    fn private_data_selection_keeps_protected_rows_disabled() {
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let scan = cleanup::sample_private_data();
+        let mode = cleanup::Mode::After;
+        for dark in [false, true] {
+            ui.choose_theme(Some(dark));
+            let (rows, n) = ui.scan_rows(&scan, mode);
+            assert_eq!(n, 3);
+            assert!(
+                rows[..3]
+                    .iter()
+                    .all(|r| r.enabled && matches!(r.mark, Some(Mark::Verified)))
+            );
+            assert!(rows[0].detail.contains("缓存") && rows[0].detail.contains("HarborMail.exe"));
+            assert!(rows[3..].iter().all(|r| !r.enabled));
+            let d=Dialog::create(&ui,"卸载后残留   ·   可选 3 项   ·   只读 3 项",
+                "「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",
+                rows,Some("隔离所选"),View::Scan(mode)).unwrap();
+            assert!(d.selected().is_empty());
+            d.set_all(true);
+            for index in 3..6 {
+                d.toggle(index);
+            }
+            assert!(d.selected().is_empty());
+            send(d.get(ROWS), LB_SETCURSEL, 0, 0);
+            d.update_detail();
+            capture_window(
+                d.hwnd,
+                IDS.into_iter().map(|id| d.get(id)),
+                if dark { "verified-dark" } else { "verified" },
+            );
+            d.toggle(0);
+            assert_eq!(d.selected(), [0]);
+        }
+        unsafe {
+            DestroyWindow(ui.hwnd);
+        }
+    }
+
+    #[test]
+    fn program_settings_are_individual_choices_and_show_pair_recovery() {
+        let ui = Ui::new().unwrap();
+        ui.scale_controls(Scale(96));
+        let (scan, records) = cleanup::sample_program_settings();
+        let mode = cleanup::Mode::After;
+        for dark in [false, true] {
+            ui.choose_theme(Some(dark));
+            let (rows, n) = ui.scan_rows(&scan, mode);
+            assert_eq!(n, 2);
+            assert!(rows[0].detail.contains("影响所有用户"));
+            assert!(rows[1].detail.contains("仅影响当前账户") && rows[1].detail.contains("发布者"));
+            assert!(
+                rows[2..]
+                    .iter()
+                    .all(|r| !r.enabled && matches!(r.mark, Some(Mark::Protect)))
+            );
+            let d=Dialog::create(&ui,"卸载后残留   ·   可选 2 项   ·   只读 4 项",
+                "「深度匹配」已核对程序路径。请查看依据后逐项勾选，隔离可撤销。只读线索和受保护项无法勾选。",
+                rows,Some("隔离所选"),View::Scan(mode)).unwrap();
+            assert!(d.selected().is_empty());
+            d.set_all(true);
+            d.toggle(2);
+            assert!(d.selected().is_empty());
+            send(d.get(ROWS), LB_SETCURSEL, 1, 0);
+            d.update_detail();
+            capture_window(
+                d.hwnd,
+                IDS.into_iter().map(|id| d.get(id)),
+                if dark { "settings-dark" } else { "settings" },
+            );
+            d.toggle(1);
+            assert_eq!(d.selected(), [1]);
+        }
+        let row = Row::recovery_item(&records[1], false);
+        assert!(row.detail.contains("一起恢复") && row.detail.contains("加密备份"));
         unsafe {
             DestroyWindow(ui.hwnd);
         }
@@ -1145,7 +1757,7 @@ mod tests {
                 false,
             ),
             Row::choice(
-                "软件设置   ·   Fox Notes".into(),
+                "注册表设置   ·   Fox Notes".into(),
                 r"HKCU\Software\Fox Tools\Fox Notes  [64 位]".into(),
                 false,
             ),
@@ -1158,11 +1770,23 @@ mod tests {
         ];
         let d = Dialog::create(
             &ui,
-            "强制卸载   ·   4 项",
+            "强制卸载   ·   可选 4 项   ·   只读 0 项",
             "不运行原卸载器。请先退出软件，勾选专属目录或卸载登记。仅隔离登记不会移除程序文件。",
-            rows,
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, mut r)| {
+                    if i == 0 {
+                        r.detail.push_str(
+                            "\n安装位置与卸载器或图标文件的目录一致。请核对目录内的个人文件。",
+                        );
+                        r.marked(Mark::Direct)
+                    } else {
+                        r.marked(Mark::Check)
+                    }
+                })
+                .collect(),
             Some("继续强制卸载"),
-            View::Review,
+            View::Scan(cleanup::Mode::Force),
         )
         .unwrap();
         assert_eq!(unsafe { IsWindowEnabled(d.get(ACCEPT)) }, 0);
@@ -1176,8 +1800,8 @@ mod tests {
         d.command(PURGE);
         assert_eq!(d.result.get(), 0);
         d.command(TOGGLE);
-        assert_eq!(d.selected().len(), 4);
-        d.command(TOGGLE);
+        assert_eq!(d.selected(), [0]);
+        d.toggle(0);
         assert!(d.selected().is_empty());
         assert!(d.run(ui.hwnd).is_none());
         drop(d);

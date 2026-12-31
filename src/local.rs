@@ -5,13 +5,70 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, LocalFree, SYSTEMTIME,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE, LocalFree,
+        SYSTEMTIME, WAIT_ABANDONED, WAIT_OBJECT_0,
     },
     Security::Cryptography::*,
-    System::{Registry::*, SystemInformation::GetLocalTime},
+    System::{
+        Registry::*,
+        SystemInformation::GetLocalTime,
+        Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+    },
 };
 
 pub const KEY: &str = r"Software\FoxUninstaller";
+
+pub(crate) fn sha256(bytes: &[u8]) -> Result<String, String> {
+    let len = u32::try_from(bytes.len()).map_err(|_| "待校验的内容过大。")?;
+    let mut hash = [0u8; 32];
+    if unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            null(),
+            0,
+            bytes.as_ptr(),
+            len,
+            hash.as_mut_ptr(),
+            32,
+        )
+    } < 0
+    {
+        return Err("系统无法计算 SHA-256。".into());
+    }
+    use std::fmt::Write;
+    let mut result = String::from("sha256:");
+    for byte in hash {
+        write!(result, "{byte:02x}").unwrap();
+    }
+    Ok(result)
+}
+
+// Serialize the read-modify-write cycle across portable copies in this session.
+// The brief lock never wraps a dialog, uninstaller or filesystem operation.
+pub struct WriteLock(HANDLE);
+impl WriteLock {
+    pub fn enter(name: &str, busy: &'static str) -> io::Result<Self> {
+        unsafe {
+            let h = CreateMutexW(null(), 0, crate::wide(name).as_ptr());
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if !matches!(WaitForSingleObject(h, 2500), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                CloseHandle(h);
+                return Err(io::Error::other(busy));
+            }
+            Ok(Self(h))
+        }
+    }
+}
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
 
 // Read a single value with a hard bound. Do not follow a length read with
 // an unbounded allocation or mistake an unreadable value for a new profile.

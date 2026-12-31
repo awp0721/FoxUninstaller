@@ -3,7 +3,7 @@
 mod isolation;
 #[cfg(test)]
 pub(super) use isolation::{inspect as inspect_isolation, measure_in};
-mod shortcut;
+pub(super) mod shortcut;
 #[cfg(test)]
 mod tests;
 
@@ -121,7 +121,7 @@ pub enum Found {
     Measured(Box<Isolation>, Option<super::Estimate>),
 }
 
-fn path_from(raw: &str) -> Option<PathBuf> {
+pub(super) fn path_from(raw: &str) -> Option<PathBuf> {
     if raw.encode_utf16().count() > MAX_PATH_UNITS || raw.chars().any(char::is_control) {
         return None;
     }

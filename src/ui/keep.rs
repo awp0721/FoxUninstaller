@@ -11,6 +11,7 @@ impl Ui {
         scan: &cleanup::Scan,
         mode: cleanup::Mode,
     ) -> (Vec<review::Row>, usize) {
+        use review::Mark;
         let keep = self.keep.borrow();
         let mut selectable = 0;
         // Candidate rows retain their indices. Shared paths are always appended
@@ -20,27 +21,89 @@ impl Ui {
             .iter()
             .map(|c| {
                 let path = c.keep_path();
-                if let Some(p) = path.as_ref()
+                let mut row = if let Some(p) = path.as_ref()
                     && let Some(reason) = keep.protecting(p)
                 {
                     let mut detail = c.detail();
                     if keep.exact(p).is_none() {
                         detail.push_str(&format!("\n与保留路径重叠　{}", reason.address()));
                     }
-                    review::Row::info(format!("本次保留   ·   {}", c.title()), detail)
+                    review::Row::info(c.title(), detail).marked(Mark::Kept)
                 } else if mode == cleanup::Mode::Preview && path.is_none() {
-                    review::Row::info(format!("仅供查看   ·   {}", c.title()), c.detail())
+                    review::Row::info(c.title(), c.detail()).marked(Mark::Reference)
                 } else {
                     selectable += 1;
-                    review::Row::choice(c.title(), c.detail(), false)
+                    review::Row::choice(c.title(), c.review_detail(), false).marked(
+                        if c.deep_match() {
+                            Mark::Verified
+                        } else if c.direct() {
+                            Mark::Direct
+                        } else {
+                            Mark::Check
+                        },
+                    )
+                };
+                row.detail.push_str(&format!("\n{}", c.evidence()));
+                if let Some(reason) = scan.installation_basis(c) {
+                    row.detail.push_str(&format!("\n安装档案　{reason}"));
                 }
+                if let Some(reason) = scan.retired_basis(c) {
+                    row.detail.push_str(&format!("\n卸载前核对　{reason}"));
+                }
+                if let Some(change) = scan.analysis.as_ref().and_then(|a| a.candidate_tag(c)) {
+                    row.title = format!("{}   ·   {}", change.label(), row.title);
+                }
+                row
             })
             .collect();
         rows.extend(scan.shared.iter().map(|(name, shared)| {
             review::Row::info(
-                format!("自动跳过   ·   路径重叠   ·   {name}"),
-                format!("{}\n{}", shared.path, shared.reason),
+                format!("路径重叠   ·   {}", comparison::field(name)),
+                format!("{}\n{}\n归属冲突　其他软件也登记了重叠路径。此处仅提示冲突，未确认目录是否仍存在。", shared.path, shared.reason),
             )
+            .marked(Mark::Protect)
+        }));
+        rows.extend(scan.deep.findings.iter().map(|finding| {
+            let mut title = format!(
+                "{}   ·   {}",
+                finding.kind.label(),
+                comparison::field(&finding.app)
+            );
+            let mut detail = if finding.kind.program_setting() {
+                format!("{}\n{}", finding.reason, finding.address)
+            } else {
+                format!("{}\n{}", finding.address, finding.reason)
+            };
+            let tag = |address: &str| {
+                scan.analysis
+                    .as_ref()
+                    .and_then(|a| a.tag(&finding.source, address))
+            };
+            if let Some(change) = tag(&finding.address) {
+                let label = if finding.additional.iter().all(|p| tag(p) == Some(change)) {
+                    change.label()
+                } else {
+                    detail.push_str(&format!("\n首处引用　{}", change.label()));
+                    "逐处核对"
+                };
+                title = format!("{label}   ·   {title}");
+            }
+            detail.push_str(&format!("\n{}", finding.evidence()));
+            if !finding.additional.is_empty() {
+                title.push_str(&format!("   ·   {} 处引用", 1 + finding.additional.len()));
+                detail.push_str("\n其他引用位置");
+                for (index, address) in finding.additional.iter().enumerate() {
+                    let change = tag(address)
+                        .map(|c| format!("{}　", c.label()))
+                        .unwrap_or_default();
+                    detail.push_str(&format!("\n第 {} 处　{change}{address}", index + 2));
+                }
+            }
+            review::Row::info(title, detail).marked(if finding.protected {
+                Mark::Protect
+            } else {
+                Mark::Reference
+            })
         }));
         (rows, selectable)
     }

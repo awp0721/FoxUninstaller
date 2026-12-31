@@ -65,10 +65,17 @@ impl Record {
         self.folder().is_some()
     }
 
-    fn folder(&self) -> Option<&Path> {
+    pub(in crate::cleanup) fn folder(&self) -> Option<&Path> {
         match &self.target {
-            Target::Folder(dir) => Some(dir),
+            Target::Folder(dir) | Target::VerifiedFolder(dir, _) => Some(dir),
             _ => None,
+        }
+    }
+
+    pub(in crate::cleanup) fn folder_identity(&self) -> &str {
+        match self.target {
+            Target::VerifiedFolder(..) => self.stamp.identity.get(..40).unwrap_or_default(),
+            _ => &self.stamp.identity,
         }
     }
 
@@ -113,7 +120,7 @@ fn same_folder(folder: &Path, record: &Record) -> bool {
     };
     files::dir(folder, false, true)
         .and_then(|handle| files::stamp(&handle))
-        .is_ok_and(|stamp| stamp.identity == record.stamp.identity)
+        .is_ok_and(|stamp| stamp.identity == record.folder_identity())
 }
 
 pub(in crate::cleanup) fn inspect(path: &Path, vault: &Vault, roots: &Roots) -> Option<Isolation> {

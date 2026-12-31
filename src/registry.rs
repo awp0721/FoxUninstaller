@@ -20,6 +20,39 @@ impl Drop for Key {
     }
 }
 
+pub(crate) fn decode_text(kind: u32, bytes: &[u8]) -> Option<String> {
+    if !matches!(kind, REG_EXPAND_SZ | REG_SZ) || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    if units.contains(&0) {
+        return None;
+    }
+    if kind == REG_EXPAND_SZ {
+        units.push(0);
+        let len = unsafe { ExpandEnvironmentStringsW(units.as_ptr(), null_mut(), 0) };
+        if !(1..=32768).contains(&len) {
+            return None;
+        }
+        let mut target = vec![0u16; len as usize];
+        let count = unsafe { ExpandEnvironmentStringsW(units.as_ptr(), target.as_mut_ptr(), len) };
+        if count == 0 || count > len {
+            return None;
+        }
+        target.truncate((count - 1) as usize);
+        units = target;
+    }
+    String::from_utf16(&units).ok()
+}
+
 impl Key {
     fn open(root: HKEY, path: &str, view: u32) -> Result<Self, u32> {
         let mut key = null_mut();
@@ -67,40 +100,7 @@ impl Key {
 
     fn text(&self, name: &str) -> String {
         self.bytes(name)
-            .and_then(|(kind, bytes)| {
-                if !matches!(kind, REG_EXPAND_SZ | REG_SZ) || bytes.len() % 2 != 0 {
-                    return None;
-                }
-                let mut units: Vec<u16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                    .collect();
-                while units.last() == Some(&0) {
-                    units.pop();
-                }
-                if units.contains(&0) {
-                    return None;
-                }
-                if kind == REG_EXPAND_SZ {
-                    units.push(0);
-                    let len = unsafe { ExpandEnvironmentStringsW(units.as_ptr(), null_mut(), 0) };
-                    if !(1..=32768).contains(&len) {
-                        return None;
-                    }
-                    let mut target = vec![0u16; len as usize];
-                    let count = unsafe {
-                        ExpandEnvironmentStringsW(units.as_ptr(), target.as_mut_ptr(), len)
-                    };
-                    if count == 0 || count > len {
-                        return None;
-                    }
-                    target.truncate((count - 1) as usize);
-                    units = target;
-                }
-                String::from_utf16(&units).ok()
-            })
+            .and_then(|(kind, bytes)| decode_text(kind, &bytes))
             .unwrap_or_default()
             .trim()
             .to_owned()

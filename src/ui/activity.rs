@@ -142,7 +142,7 @@ fn receipt_row(receipt: &Receipt, ids: &HashSet<&str>) -> review::Row {
         detail.push_str("本次未运行厂商卸载器。只隔离卸载登记时，程序文件仍在。\n\n");
     }
     for state in [
-        Failed, Unverified, Removed, Isolated, Restored, Purged, Kept, Skipped, Info,
+        Failed, Unverified, Info, Removed, Isolated, Restored, Purged, Kept, Skipped,
     ] {
         for line in receipt.lines.iter().filter(|l| l.state == state) {
             let missing = line.link.as_deref().is_some_and(|id| !ids.contains(id));
@@ -476,7 +476,9 @@ impl Ui {
                         native::notice(
                             self.hwnd,
                             "恢复中心为空",
-                            &format!("隔离过的目录和注册表项会显示在这里。{skipped}"),
+                            &format!(
+                                "隔离项和已停用的计划任务、服务及驱动登记会显示在这里。{skipped}"
+                            ),
                             false,
                         );
                         return;
@@ -490,9 +492,15 @@ impl Ui {
                         Subset::Folder(_) => "恢复中心   ·   路径反查   ·   1 项".into(),
                         Subset::All => format!("恢复中心   ·   {} 项", indices.len()),
                     };
-                    let hint = format!(
-                        "隔离项仍占用原磁盘空间。恢复不会覆盖同名文件。永久清理后无法撤销。{skipped}"
-                    );
+                    let hint = if indices.iter().any(|&i| book.records[i].restore_only()) {
+                        format!(
+                            "计划任务、服务和驱动仅可恢复。永久清理其他项目时，请先取消勾选这些登记。{skipped}"
+                        )
+                    } else {
+                        format!(
+                            "隔离项仍占用原磁盘空间。恢复不会覆盖同名文件。永久清理后无法撤销。{skipped}"
+                        )
+                    };
                     let rows = indices
                         .iter()
                         .map(|&i| {
@@ -524,10 +532,30 @@ impl Ui {
     }
 
     fn finish_records(&self, chosen: Vec<cleanup::Record>, purge: bool) {
-        let (verb, desc) = if purge {
+        let (verb, desc) = if purge && chosen.iter().all(cleanup::Record::binding) {
+            (
+                "永久清理",
+                "仅删除所选登记值的加密备份，无法撤销。不会删除程序文件或更改现有登记。",
+            )
+        } else if purge {
             (
                 "永久清理",
                 "所选隔离项及其所有内容将永久删除，不进入回收站，无法撤销。若过程中有文件被占用，部分内容可能已被清理。",
+            )
+        } else if chosen.iter().any(cleanup::Record::service) {
+            (
+                "恢复",
+                "服务或驱动将恢复为手动启动，影响所有用户，不会立即启动或加载。若文件重新出现或配置变化会跳过。其他所选启动项和计划任务可能按原规则再次运行。",
+            )
+        } else if chosen.iter().any(cleanup::Record::autostart) {
+            (
+                "恢复",
+                "恢复后启动项可能在登录时运行，计划任务将按原规则重新启用。原位置被占用或任务定义变化时会跳过。",
+            )
+        } else if chosen.iter().any(cleanup::Record::binding) {
+            (
+                "恢复",
+                "只写回原登记值，配对的显示名和发布者会一起恢复。原文件重新出现、已有新值或登记结构变化时保留现状。其他所选项目也将恢复。",
             )
         } else {
             (

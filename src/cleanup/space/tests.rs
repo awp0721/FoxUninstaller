@@ -35,14 +35,14 @@ fn example() -> (Vec<Entry>, Vec<Usage>) {
 fn explicit_record_matches_only_complete_same_directory_and_registration() {
     let (all, mut rows) = example();
     let (key, _guard) = test_settings_key();
-    assert!(Baseline::load(&key).unwrap().is_none());
+    assert!(History::load(&key).unwrap().records.is_empty());
     let time = "2026-12-26 23:45:37".to_string();
     assert!(rows[0].cross_drive());
     let old = Baseline::from_scan(time.clone(), &all, &rows);
     assert_eq!(old.count(), 2);
-    old.save(&key).unwrap();
-    let saved = Baseline::load(&key).unwrap().unwrap();
-    assert_eq!(saved, old);
+    let saved = History::append(&key, old).unwrap();
+    assert_eq!(History::load(&key).unwrap(), saved);
+    let old = &saved.records[0];
     let source = &all[0].source;
     let mut another = source.clone();
     another.user = false;
@@ -64,14 +64,56 @@ fn explicit_record_matches_only_complete_same_directory_and_registration() {
     rows[0].folders[0].size.as_mut().unwrap().complete = false;
     assert!(!rows[0].cross_drive());
     assert_eq!(old.previous(source, &rows[0].folders[0]), None);
-    let changed = Baseline::from_scan(time.clone(), &all, &rows);
+    let changed = Baseline::from_scan("2026-12-26 23:45:38".into(), &all, &rows);
     assert_eq!(changed.count(), 1);
-    changed.save(&key).unwrap();
+    let saved = History::append(&key, changed).unwrap();
+    assert_eq!(saved.records.len(), 2);
+    assert_eq!(saved.records[0], *old);
+    assert!(History::append(&key, Baseline::from_scan(time.clone(), &all, &rows)).is_err());
     rows[0].stale = true;
-    assert!(Baseline::from_scan(time, &all, &rows).save(&key).is_err());
-    assert_eq!(Baseline::load(&key).unwrap().unwrap(), changed);
-    Baseline::clear(&key).unwrap();
-    assert!(Baseline::load(&key).unwrap().is_none());
+    assert!(History::append(&key, Baseline::from_scan(time, &all, &rows)).is_err());
+    assert_eq!(History::load(&key).unwrap(), saved);
+    History::clear(&key).unwrap();
+    assert!(History::load(&key).unwrap().records.is_empty());
+}
+
+#[test]
+fn child_sizes_follow_identity_and_periods_use_only_prior_local_dates() {
+    let (all, mut rows) = example();
+    rows[0].folders[0].add_child("资源", 0, 7);
+    let dates = [
+        "2023-12-02 23:59:59",
+        "2024-01-31 09:00:00",
+        "2024-02-23 00:00:00",
+        "2024-02-29 15:36:00",
+        "2024-03-01 23:55:17",
+    ];
+    let (key, _guard) = test_settings_key();
+    for t in dates {
+        History::append(&key, Baseline::from_scan(t.into(), &all, &rows)).unwrap();
+    }
+    let h = History::load(&key).unwrap();
+    let now = dates[4];
+    assert_eq!(h.basis(now, &Period::Last), Some(3));
+    assert_eq!(h.basis(now, &Period::Days(7)), Some(2));
+    assert_eq!(h.basis(now, &Period::Days(30)), Some(1));
+    assert_eq!(h.basis(now, &Period::Days(90)), Some(0));
+    assert_eq!(h.basis(now, &Period::Saved(dates[1].into())), Some(1));
+    assert_eq!(h.basis(now, &Period::Saved(now.into())), None);
+    assert_eq!(h.basis("2024-04-01 12:00:00", &Period::Days(7)), None);
+    let source = &all[0].source;
+    let folder = &mut rows[0].folders[0];
+    let mut child = folder.breakdown.children[0].clone();
+    child.bytes = 380;
+    let previous = |f: &Folder, c: &Child| h.records[0].previous_child(source, f, c);
+    assert_eq!(previous(folder, &child), Some(0));
+    child.name.push('A');
+    assert_eq!(previous(folder, &child), None);
+    child.name.pop();
+    child.identity = "f".repeat(40);
+    assert_eq!(previous(folder, &child), None);
+    folder.stamp.as_mut().unwrap().identity = "a".repeat(40);
+    assert_eq!(previous(folder, &folder.breakdown.children[0]), None);
 }
 
 #[test]
@@ -157,6 +199,41 @@ fn custom_installations_are_measured_but_never_added_to_cleanup() {
     row.measure(estimate::QUICK, &|| false, &mut |n| visits += n);
     assert_eq!(visits, 1);
     assert_eq!(row.folders[0].bytes(), Some(7));
+    entry.source.view = windows_sys::Win32::System::Registry::KEY_WOW64_64KEY;
+    let nested = dir.join("Cache").join("images");
+    fs::create_dir_all(&nested).unwrap();
+    let data = nested.join("item.bin");
+    let measure = || {
+        let mut row = Usage {
+            folders: vec![program(&entry, &guard).unwrap()],
+            ..Default::default()
+        };
+        row.measure(estimate::QUICK, &|| false, &mut |_| {});
+        row
+    };
+    fs::write(&data, [0; 123]).unwrap();
+    let (key, _guard) = test_settings_key();
+    let old = Baseline::from_scan(
+        "2026-12-18 17:12:11".into(),
+        std::slice::from_ref(&entry),
+        &[measure()],
+    );
+    History::append(&key, old).unwrap();
+    fs::write(&data, [0; 1200]).unwrap();
+    let history = History::load(&key).unwrap();
+    let now = measure();
+    let parent = &now.folders[0];
+    let child = &parent.breakdown.children[0];
+    assert_eq!(parent.bytes(), Some(1207));
+    assert_eq!(child.name, "Cache");
+    assert_eq!(child.bytes, 1200);
+    assert_eq!(
+        history.records[0].previous_child(&entry.source, parent, child),
+        Some(123)
+    );
+    fs::remove_file(data).unwrap();
+    fs::remove_dir(nested).unwrap();
+    fs::remove_dir(dir.join("Cache")).unwrap();
     let mut other = fixture("Another", "", "", None, false);
     other.location = Some(dir.join("nested"));
     assert!(program(&entry, &Guard::new(std::iter::once(&other))).is_none());
@@ -252,8 +329,18 @@ fn desktop_space_coverage() {
     }
     let saved = Baseline::from_scan(crate::local::timestamp(), &entries, &rows);
     assert_eq!(saved.count(), seen.len());
+    let children: usize = rows
+        .iter()
+        .flat_map(|r| &r.folders)
+        .map(|f| {
+            assert!(f.breakdown.children.len() <= CHILD_LIMIT);
+            let bytes: u64 = f.breakdown.children.iter().map(|c| c.bytes).sum();
+            assert!(bytes <= f.bytes().unwrap_or(0));
+            f.breakdown.children.len()
+        })
+        .sum();
     println!(
-        "apps {counted}/{}, cross-drive {}, folders (program/data/shared) {categories:?}, incomplete {incomplete}, discovery {prepared:.2?}, elapsed {:.2?}",
+        "apps {counted}/{}, cross-drive {}, folders (program/data/shared) {categories:?}, incomplete {incomplete}, children {children}, discovery {prepared:.2?}, elapsed {:.2?}",
         selected.len(),
         rows.iter().filter(|r| r.cross_drive()).count(),
         start.elapsed()

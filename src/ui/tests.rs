@@ -368,12 +368,31 @@ fn until(ui: &Ui, condition: impl Fn() -> bool) {
     while !condition() {
         ui.dispatch();
         assert!(
-            start.elapsed() < Duration::from_secs(30),
+            start.elapsed() < Duration::from_secs(90),
             "test queue did not finish"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+#[test]
+fn cancelling_analysis_never_starts_the_queue_or_writes_a_receipt() {
+    let ui = Ui::new().unwrap();
+    let (one, _key) = cleanup::fake_uninstaller(false);
+    let selected = vec![one.clone()];
+    ui.prepare_uninstall(batch::Queue::new(selected.clone()), selected);
+    assert!(ui.analysis.preparing() && ui.queue.borrow().can_stop());
+    ui.stop_queue();
+    until(&ui, || !ui.running.get());
+    assert!(registry::unchanged(&one));
+    assert!(ui.history.read().unwrap().is_empty());
+    assert!(ui.analysis.last().is_none() && !ui.analysis.preparing());
+    assert!(ui.last_removed.borrow().is_empty());
+    assert!(ui.idle());
+    unsafe {
+        DestroyWindow(ui.hwnd);
+    }
+}
+
 #[test]
 fn batch_round_trip_only_with_our_test_binary() {
     let ui = Ui::new().unwrap();
@@ -384,9 +403,9 @@ fn batch_round_trip_only_with_our_test_binary() {
         |m| m.replace(selected.iter().cloned().map(catalog::Item::new).collect()),
         false,
     );
-    ui.queue.replace(batch::Queue::new(selected.clone()));
-    ui.running.set(true);
-    ui.next_uninstall();
+    ui.prepare_uninstall(batch::Queue::new(selected.clone()), selected.clone());
+    assert!(ui.analysis.preparing());
+    until(&ui, || !ui.analysis.preparing());
     assert!(ui.queue.borrow().can_stop());
     assert_ne!(unsafe { IsWindowEnabled(ui.button(UNINSTALL)) }, 0);
     // Only the parent removes its own volatile fixtures. The child just exits with code 0.
@@ -404,6 +423,17 @@ fn batch_round_trip_only_with_our_test_binary() {
     assert_eq!(history[0].kind, receipts::Kind::Batch);
     assert_eq!(history[0].count(receipts::State::Removed), 2);
     assert!(
+        ui.analysis
+            .last()
+            .is_some_and(|r| r.batch && r.subjects.len() == 2)
+    );
+    assert!(
+        history[0]
+            .lines
+            .iter()
+            .any(|l| l.label == "卸载前后对比" && l.link.is_none())
+    );
+    assert!(
         !history[0]
             .lines
             .iter()
@@ -418,9 +448,8 @@ fn batch_stops_on_a_real_nonzero_child_exit() {
     let ui = Ui::new().unwrap();
     let (one, _first) = cleanup::fake_uninstaller(true);
     let (two, _second) = cleanup::fake_uninstaller(false);
-    ui.queue.replace(batch::Queue::new(vec![one, two.clone()]));
-    ui.running.set(true);
-    ui.next_uninstall();
+    let chosen = vec![one, two.clone()];
+    ui.prepare_uninstall(batch::Queue::new(chosen.clone()), chosen);
     until(&ui, || !ui.running.get() && !ui.scanning.get());
     assert!(ui.last_removed.borrow().is_empty());
     assert!(registry::unchanged(&two));

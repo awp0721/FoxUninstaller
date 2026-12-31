@@ -809,6 +809,7 @@ impl Ui {
                     SCAN => ("\u{e721}", "卸载预检"),
                     FORCE => ("\u{e7ba}", "强制卸载"),
                     RECOVER => ("\u{e777}", "恢复中心"),
+                    _ if self.analysis.preparing() => ("\u{e71a}", "取消准备"),
                     _ if self.running.get() && self.queue.borrow().can_stop() => {
                         ("\u{e71a}", "停止队列")
                     }

@@ -3,8 +3,10 @@
 mod baseline;
 #[cfg(test)]
 mod tests;
+pub(crate) mod uninstall;
 
-pub use baseline::Baseline;
+pub use super::estimate::{CHILD_LIMIT, Child};
+pub use baseline::{Baseline, History, Period, RETAIN};
 
 use super::{
     Estimate, Guard, PathPolicy, Preview, Roots, Stamp, estimate, files, preview, rules, shared,
@@ -34,6 +36,7 @@ pub struct Folder {
     pub kind: Kind,
     pub reason: String,
     pub size: Option<Estimate>,
+    pub breakdown: estimate::Breakdown,
     stamp: Option<Stamp>,
 }
 
@@ -42,6 +45,7 @@ impl Folder {
     pub(crate) fn example(path: &str, kind: Kind, bytes: u64, number: u64) -> Self {
         Self {
             path: path.to_owned(),
+            breakdown: Default::default(),
             kind,
             reason: match kind {
                 Kind::Program => "与登记的安装位置一致",
@@ -65,6 +69,15 @@ impl Folder {
         self.path.as_bytes()[0].to_ascii_uppercase() as char
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_child(&mut self, name: &str, bytes: u64, id: u64) {
+        self.breakdown.children.push(Child {
+            name: name.into(),
+            bytes,
+            identity: format!("{id:040x}"),
+        });
+    }
+
     pub fn bytes(&self) -> Option<u64> {
         self.size.filter(|s| s.complete).map(|s| s.bytes)
     }
@@ -73,6 +86,7 @@ impl Folder {
         self.reason = reason.into();
         self.stamp = None;
         self.size = None;
+        self.breakdown = Default::default();
     }
 }
 
@@ -131,6 +145,7 @@ impl Usage {
             };
             folders.push(Folder {
                 path: item.path,
+                breakdown: Default::default(),
                 kind,
                 reason,
                 size: None,
@@ -156,9 +171,22 @@ impl Usage {
                 return;
             }
             let Some(stamp) = &folder.stamp else { continue };
-            match estimate::detailed(Path::new(&folder.path), stamp, limits, cancelled, visited) {
+            let mut breakdown = estimate::Breakdown::default();
+            match estimate::detailed(
+                Path::new(&folder.path),
+                stamp,
+                limits,
+                cancelled,
+                visited,
+                Some(&mut breakdown),
+            ) {
                 Some((size, reason)) => {
                     folder.size = Some(size);
+                    folder.breakdown = if size.complete {
+                        breakdown
+                    } else {
+                        Default::default()
+                    };
                     if let Some(reason) = reason {
                         let hint = if limits == estimate::QUICK
                             && matches!(
@@ -231,6 +259,7 @@ fn program(entry: &Entry, guard: &Guard) -> Option<Folder> {
     }
     Some(Folder {
         path: dir.to_str()?.into(),
+        breakdown: Default::default(),
         kind: Kind::Program,
         reason: format!("{reason}。仅用于统计。"),
         size: None,

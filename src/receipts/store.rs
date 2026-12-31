@@ -5,14 +5,6 @@ use crate::{cleanup, local};
 use std::{
     collections::{HashMap, HashSet},
     io,
-    ptr::null,
-};
-use windows_sys::{
-    Win32::{
-        Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
-        System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
-    },
-    core::w,
 };
 
 const VALUE: &str = "UninstallReceipts";
@@ -111,31 +103,11 @@ fn unpack(bytes: &[u8]) -> io::Result<Vec<Receipt>> {
     Ok(history)
 }
 
-// Serialize the read-modify-write cycle across portable copies in this session.
-// The brief lock never wraps a dialog, uninstaller or filesystem operation.
-struct Guard(HANDLE);
-impl Guard {
-    fn enter() -> io::Result<Self> {
-        unsafe {
-            let h = CreateMutexW(null(), 0, w!("Local\\FoxUninstaller.Receipts.1"));
-            if h.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            if !matches!(WaitForSingleObject(h, 2500), WAIT_OBJECT_0 | WAIT_ABANDONED) {
-                CloseHandle(h);
-                return Err(io::Error::other("卸载回执正在使用中，请稍后重试。"));
-            }
-            Ok(Self(h))
-        }
-    }
-}
-impl Drop for Guard {
-    fn drop(&mut self) {
-        unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
-        }
-    }
+fn lock() -> io::Result<local::WriteLock> {
+    local::WriteLock::enter(
+        r"Local\FoxUninstaller.Receipts.1",
+        "卸载回执正在使用中，请稍后重试。",
+    )
 }
 
 #[derive(Default, Clone)]
@@ -186,7 +158,7 @@ impl Store {
     }
 
     pub fn append(&self, receipt: &Receipt) -> io::Result<Vec<Receipt>> {
-        let _guard = Guard::enter()?;
+        let _guard = lock()?;
         let mut history = self.read()?;
         history.insert(0, receipt.clone());
         self.write(&mut history)?;
@@ -205,7 +177,7 @@ impl Store {
         if done.is_empty() {
             return Ok(());
         }
-        let _guard = Guard::enter()?;
+        let _guard = lock()?;
         let mut history = self.read()?;
         let time = local::timestamp();
         let mut changed = false;
@@ -219,7 +191,7 @@ impl Store {
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        let _guard = Guard::enter()?;
+        let _guard = lock()?;
         local::clear(self.key(), VALUE)
     }
 }

@@ -84,7 +84,11 @@ pub(super) struct View {
 #[derive(Default)]
 pub(super) struct Model {
     pub rows: Vec<Usage>,
-    pub old: Option<Baseline>,
+    pub history: History,
+    pub period: Period,
+    pub basis: Option<usize>,
+    pub tab: Tab,
+    pub panel: Vec<Detail>,
     pub load_error: Option<String>,
     pub filter: Filter,
     pub view: View,
@@ -92,11 +96,29 @@ pub(super) struct Model {
 }
 
 impl Model {
-    pub fn previous(&self, app: &Entry, folder: &Folder) -> Option<u64> {
-        self.old.as_ref()?.previous(&app.source, folder)
+    pub fn old(&self) -> Option<&Baseline> {
+        self.history.records.get(self.basis?)
     }
 
-    pub fn details(&self, app: &Entry, row: &Usage, selected: Option<usize>) -> String {
+    pub fn saved(&self) -> bool {
+        self.history
+            .records
+            .last()
+            .is_some_and(|b| b.time == self.time)
+    }
+
+    pub fn outdated(&self) -> bool {
+        self.history
+            .records
+            .last()
+            .is_some_and(|b| b.time > self.time)
+    }
+
+    pub fn previous(&self, app: &Entry, folder: &Folder) -> Option<u64> {
+        self.old()?.previous(&app.source, folder)
+    }
+
+    pub fn folder_details(&self, app: &Entry, row: &Usage, selected: Option<usize>) -> String {
         let Some(folder) = selected.and_then(|j| row.folders.get(j)) else {
             let why = if row.stale {
                 "卸载登记已变化。请关闭账本，按 F5 刷新软件列表。"
@@ -123,12 +145,12 @@ impl Model {
             None => "未计入合计和增长。".into(),
             Some(Estimate { bytes, .. }) => match self.previous(app, folder) {
                 Some(before) => format!(
-                    "上次 {}　现在 {}　{}",
+                    "对比时 {}　现在 {}　{}",
                     byte_size(before),
                     byte_size(bytes),
                     delta_text(i128::from(bytes) - i128::from(before))
                 ),
-                None if self.old.is_some() => "上次没有可比的同一目录，未计算变化。".into(),
+                None if self.old().is_some() => "所选记录里没有可比的同一目录，未计算变化。".into(),
                 None => format!("文件逻辑大小　{}", byte_size(bytes)),
             },
         };
@@ -136,7 +158,12 @@ impl Model {
     }
 
     pub fn rebuild(&mut self, all: &[Entry]) {
-        if self.old.is_none() {
+        self.basis = self.history.basis(&self.time, &self.period);
+        if self.basis.is_none() && !matches!(self.period, Period::Last) {
+            self.period = Period::Last;
+            self.basis = self.history.basis(&self.time, &self.period);
+        }
+        if self.basis.is_none() {
             self.filter.growth = false;
         }
         let mut view = View::default();
@@ -225,7 +252,7 @@ impl Model {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let prefix = if cross { "跨盘 · " } else { "" };
-                let suffix = if self.old.is_some() && size.comparable < size.counted {
+                let suffix = if self.old().is_some() && size.comparable < size.counted {
                     format!(" · {}/{} 可比", size.comparable, size.counted)
                 } else if size.counted < line.folders.len() || row.skipped > 0 {
                     " · 部分未计入".to_owned()

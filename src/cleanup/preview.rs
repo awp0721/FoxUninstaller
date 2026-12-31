@@ -147,7 +147,18 @@ fn collect(
             }
         };
         let (label, reason) = match &target {
-            Target::Key(_) => ("软件设置", "软件名匹配，可能含个人设置"),
+            Target::Shortcut(_)
+            | Target::Retired(_)
+            | Target::UninstallLink(_)
+            | Target::VerifiedFolder(..)
+            | Target::Install(_)
+            | Target::VerifiedKey(_)
+            | Target::Run(_)
+            | Target::Task(_)
+            | Target::Service(_)
+            | Target::Binding(_)
+            | Target::StartupLink(_) => continue,
+            Target::Key(_) => ("软件设置", "注册表键名匹配，可能含个人设置"),
             Target::Folder(dir) => {
                 let registered = location.as_ref().is_some_and(|p| *p == rules::lower(dir));
                 let binary = !registered && binaries.iter().any(|bin| contains_binary(dir, bin));
@@ -242,6 +253,7 @@ mod tests {
         fs::write(settings.join("user.txt"), b"settings").unwrap();
         let roots = Roots {
             folders: vec![(apps, true), (data, true)],
+            ..Roots::default()
         };
         let inspect = |e: &Entry| collect(e, &roots, &Guard::default(), false, &|| false).unwrap();
         let mut entry = fixture(&name, "", "", None, true);

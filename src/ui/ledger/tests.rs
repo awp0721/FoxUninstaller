@@ -84,15 +84,58 @@ fn sample(all: &[Entry]) -> Model {
         0,
     )];
     then[13].folders.clear();
-    let old = Baseline::from_scan("2026-12-19 16:23:10".into(), all, &then);
+    for (folder, name, before, after, id) in [
+        (0, "Modules", 5050, 5050, 31),
+        (1, "Media Cache", 360, 2510, 32),
+        (1, "Projects", 490, 695, 33),
+        (1, "Logs", 60, 45, 34),
+        (2, "Profiles", 130, 159, 35),
+    ] {
+        then[0].folders[folder].add_child(name, before * MIB, id);
+        rows[0].folders[folder].add_child(name, after * MIB, id);
+    }
+    rows[0].folders[3].add_child("Plugins", 15 * MIB, 36);
+    then[7].folders[1].add_child("Attachments", 366 * MIB, 37);
+    rows[7].folders[1].add_child("Attachments", 1630 * MIB, 37);
+    let mut history = History::default();
+    for (day, size) in [
+        (1, 610),
+        (4, 740),
+        (7, 1050),
+        (10, 790),
+        (13, 680),
+        (16, 865),
+        (19, 920),
+    ] {
+        then[0].folders[1].size.as_mut().unwrap().bytes = size * MIB;
+        then[0].folders[1].breakdown.children[0].bytes = (size - 560) * MIB;
+        history.records.push(Baseline::from_scan(
+            format!("2026-12-{day:02} 16:23:10"),
+            all,
+            &then,
+        ));
+    }
     let mut m = Model {
         rows,
-        old: Some(old),
+        history,
         time: "2026-12-26 17:52:31".into(),
         ..Default::default()
     };
     m.rebuild(all);
     m
+}
+
+#[test]
+fn newer_history_is_distinct_from_the_current_scan() {
+    let all: Vec<_> = examples().into_iter().map(|i| i.data).collect();
+    let mut m = sample(&all);
+    assert!(!m.saved() && !m.outdated());
+    m.time = m.history.records.last().unwrap().time.clone();
+    assert!(m.saved() && !m.outdated());
+    m.time = "2026-12-18 12:00:00".into();
+    m.rebuild(&all);
+    assert!(!m.saved() && m.outdated());
+    assert_eq!(m.old().unwrap().time, "2026-12-16 16:23:10");
 }
 
 #[test]
@@ -151,7 +194,7 @@ fn ranking_partitions_by_drive_and_only_compares_matching_directories() {
     m.filter.drive = Some('Q');
     m.rebuild(&all);
     assert!(m.view.lines.is_empty() && m.view.amount.total().is_none());
-    m.load(Ok(None));
+    m.load(Ok(History::default()));
     m.rebuild(&all);
     assert!(!m.filter.growth);
 }
@@ -188,6 +231,94 @@ fn main_list_filter_and_selection_map_to_catalog_indices_not_rows() {
 
 fn capture(window: &Window, tag: &str) {
     capture_window(window.hwnd, IDS.into_iter().map(|id| window.get(id)), tag)
+}
+
+#[test]
+fn child_ranking_and_history_follow_the_visible_app_and_never_open_historical_paths() {
+    let ui = Ui::new().unwrap();
+    ui.choose_theme(Some(false));
+    ui.update_model(|m| m.replace(examples()), false);
+    let win = Window::create(&ui).unwrap();
+    win.rescale(Scale(96));
+    place(win.hwnd, rect(0, 0, 980, 678));
+    win.model.replace(sample(&win.all));
+    win.phase.set(Phase::Done);
+    win.rebuild(false);
+    let by_size = win.model.borrow().leaders(&win.all);
+    assert_eq!(by_size[0].value, 5050 * i128::from(MIB));
+    win.command(GROWTH);
+    let by_growth = win.model.borrow().leaders(&win.all);
+    assert_eq!(by_growth.len(), 4);
+    assert_eq!(by_growth[1].value, 1264 * i128::from(MIB));
+    win.show_leader(&by_growth[1]);
+    assert_eq!(win.selected_row(), Some(7));
+    assert_eq!(
+        win.action(FIND),
+        Some(Action::Lookup(
+            r"C:\Users\Example\AppData\Local\Harbor Mail\Attachments".into()
+        ))
+    );
+    win.show_leader(&by_growth[0]);
+    win.command(CHILDREN);
+    assert_eq!(win.model.borrow().panel[0].title, "Media Cache");
+    assert_eq!(
+        win.model.borrow().panel[0].delta,
+        Some(2150 * i128::from(MIB))
+    );
+    assert_eq!(win.model.borrow().panel.last().unwrap().delta, None);
+    assert_eq!(
+        win.action(FIND),
+        Some(Action::Lookup(
+            r"C:\Users\Example\AppData\Local\Atlas Studio\Media Cache".into()
+        ))
+    );
+    capture(&win, "ledger-children");
+    win.model.borrow_mut().filter.drive = Some('C');
+    win.rebuild(true);
+    assert_eq!(win.model.borrow().panel.len(), 5);
+    win.command(TREND);
+    assert_eq!(win.model.borrow().panel.len(), 8);
+    assert_eq!(
+        win.model.borrow().panel[0].bytes,
+        Some((3260 + 195 + 42) * MIB)
+    );
+    assert!(win.chosen_time().is_none() && win.action(FIND).is_none());
+    win.compare(Period::Days(30));
+    assert_eq!(win.model.borrow().basis, Some(0));
+    assert_eq!(
+        win.model.borrow().panel[0].delta,
+        Some(2369 * i128::from(MIB))
+    );
+    capture(&win, "ledger-trend");
+    ui.choose_theme(Some(true));
+    send(win.hwnd, WM_SETTINGCHANGE, 0, 0);
+    capture(&win, "ledger-trend-dark");
+    win.compare(Period::Days(7));
+    assert_eq!(win.model.borrow().panel.len(), 2);
+    send(win.get(FOLDERS), LB_SETCURSEL, 1, 0);
+    win.details();
+    assert_eq!(win.chosen_time().as_deref(), Some("2026-12-19 16:23:10"));
+    assert_eq!(win.action(FIND), None);
+    win.command(FIND);
+    assert_eq!(win.model.borrow().tab, Tab::Folders);
+    assert_eq!(win.model.borrow().basis, Some(6));
+    assert_eq!(win.selected_row(), Some(0));
+    let missing = Baseline::from_scan(
+        "2026-12-16 09:00:00".into(),
+        &win.all,
+        &win.model.borrow().rows[1..],
+    );
+    win.model.borrow_mut().history.records[5] = missing;
+    win.compare(Period::Last);
+    win.command(TREND);
+    assert!(win.model.borrow().panel[2].bytes.is_none());
+    place(win.hwnd, rect(0, 0, 740, 512));
+    capture(&win, "ledger-trend-small");
+    win.rescale(Scale(144));
+    place(win.hwnd, rect(0, 0, 1260, 805));
+    capture(&win, "ledger-trend-dpi");
+    drop(win);
+    unsafe { DestroyWindow(ui.hwnd) };
 }
 
 #[test]
@@ -257,13 +388,13 @@ fn dialog_routes_selected_path_and_app_across_filter_sort_and_resize() {
     assert_eq!(win.action(LOCATE), action);
     capture(&win, "ledger-dpi");
     let active_path = win.action(FIND);
-    win.model.borrow_mut().load(Ok(None));
+    win.model.borrow_mut().load(Ok(History::default()));
     win.rebuild(true);
     assert_eq!(win.action(FIND), active_path);
     win.rescale(Scale(96));
     place(win.hwnd, rect(0, 0, 740, 512));
     win.model.borrow_mut().filter = Filter::default();
-    win.model.borrow_mut().load(Ok(None));
+    win.model.borrow_mut().load(Ok(History::default()));
     win.rebuild(false);
     assert_eq!(unsafe { IsWindowEnabled(win.get(GROWTH)) }, 0);
     capture(&win, "ledger-small");
@@ -298,10 +429,8 @@ fn rows_are_whole_and_commands_remain_separate_on_small_and_scaled_screens() {
                         );
                     }
                 }
-                for (r, height) in [
-                    (l.controls[5], l.app_height),
-                    (l.controls[6], l.folder_height),
-                ] {
+                for (id, height) in [(APPS, l.app_height), (FOLDERS, l.folder_height)] {
+                    let r = l.controls[IDS.iter().position(|&n| n == id).unwrap()];
                     assert_eq!((r.bottom - r.top) % height, 0);
                     assert!(height >= s.px(54));
                 }

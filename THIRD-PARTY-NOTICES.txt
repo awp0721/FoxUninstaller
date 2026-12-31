@@ -1,4 +1,8 @@
 windows-sys 0.61.2 and windows-link 0.2.1
+windows 0.62.2, windows-core 0.62.2, windows-collections 0.3.2
+windows-future 0.3.2, windows-numerics 0.3.1, windows-result 0.4.1
+windows-strings 0.5.1, windows-threading 0.2.1
+windows-implement 0.60.2 and windows-interface 0.59.3
 https://github.com/microsoft/windows-rs
 
 serde_json 1.0.157 and serde_core 1.0.230

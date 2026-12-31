@@ -1,6 +1,9 @@
 //! Read only a bounded local LinkInfo hint (MS-SHLLINK §2.1–2.3). Never ask
 //! the shell to resolve the link, expand variables, read its icon or run its target.
 //! https://learn.microsoft.com/openspecs/windows_protocols/ms-shllink/6813269d-0cc8-4be2-933f-e96e8e3412dc
+pub(in crate::cleanup) mod git;
+pub(in crate::cleanup) use git::git_pair;
+
 use super::{MAX_PATH_UNITS, command, path_from};
 use std::{
     fs::File,
@@ -31,11 +34,16 @@ fn device_name(name: &str) -> bool {
     })
 }
 
-pub(super) fn target(path: &Path) -> Option<PathBuf> {
-    if !command::local_drive(path)
-        || path.components().count() > 128
-        || path.to_str()?.split('\\').any(device_name)
-    {
+pub(in crate::cleanup) fn valid_path(path: &Path) -> bool {
+    command::local_drive(path)
+        && path.components().count() <= 128
+        && path
+            .to_str()
+            .is_some_and(|raw| !raw.split('\\').any(device_name))
+}
+
+pub(in crate::cleanup) fn target(path: &Path) -> Option<PathBuf> {
+    if !valid_path(path) {
         return None;
     }
     let _pins = crate::cleanup::pin_ancestors(path).ok()?;
@@ -45,6 +53,10 @@ pub(super) fn target(path: &Path) -> Option<PathBuf> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
         .open(path)
         .ok()?;
+    read_link(&file).map(|(path, _)| path)
+}
+
+fn read_link(file: &File) -> Option<(PathBuf, Vec<u8>)> {
     let meta = file.metadata().ok()?;
     if !meta.is_file()
         || meta.len() > LIMIT
@@ -63,7 +75,18 @@ pub(super) fn target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let target = parse(&bytes)?;
-    command::local_drive(&target).then_some(target)
+    command::local_drive(&target).then_some((target, bytes))
+}
+
+// Arguments may select another profile or another product in the same launcher.
+// Preserve those links and any with an alternative target mechanism.
+pub(in crate::cleanup) fn direct(file: &File) -> Option<(PathBuf, String)> {
+    let (target, bytes) = read_link(file)?;
+    let flags = dword(&bytes, 20)? as i32;
+    if flags & (SLDF_HAS_ARGS | SLDF_HAS_EXP_SZ | SLDF_FORCE_UNCNAME) != 0 {
+        return None;
+    }
+    Some((target, crate::local::sha256(&bytes).ok()?))
 }
 
 fn dword(bytes: &[u8], offset: usize) -> Option<usize> {
@@ -161,14 +184,14 @@ fn parse(bytes: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::cleanup) mod tests {
     use super::*;
 
     fn put(bytes: &mut [u8], offset: usize, n: u32) {
         bytes[offset..offset + 4].copy_from_slice(&n.to_le_bytes());
     }
 
-    fn link(base: &str, suffix: &str, unicode: bool) -> Vec<u8> {
+    pub(in crate::cleanup) fn link(base: &str, suffix: &str, unicode: bool) -> Vec<u8> {
         let mut bytes = vec![0; HEADER];
         put(&mut bytes, 0, HEADER as u32);
         bytes[4..20].copy_from_slice(&LINK_CLSID);

@@ -14,6 +14,15 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    fn trend_height(&self, s: Scale) -> i32 {
+        let h = self.footer - self.info;
+        if h < s.px(76) {
+            0
+        } else {
+            (h - s.px(56)).min(s.px(86))
+        }
+    }
+
     pub fn new(s: Scale, w: i32, h: i32) -> Self {
         let p = |n| s.px(n);
         let tight = w < p(702);
@@ -41,6 +50,8 @@ impl Layout {
         let info = rows + folder_space;
         let wbtn = p(if tight { 78 } else { 96 });
         let gap = p(8);
+        let bottom_w = ((w - 2 * margin - 5 * gap) / 6).min(wbtn);
+        let tab_w = ((right - wbtn - split - p(9)) / 3).min(p(82));
         let bottom = h - p(if small { 42 } else { 49 });
         let bar_h = p(32);
         let controls = IDS.map(|id| match id {
@@ -49,7 +60,12 @@ impl Layout {
             AGAIN => rect(right - wbtn, p(14), wbtn, bar_h),
             SIZE => rect(margin - p(5), rows - p(38), p(76), p(38)),
             GROWTH => rect(margin + p(73), rows - p(38), p(76), p(38)),
+            LEADERS => rect(margin + p(153), rows - p(34), p(90), p(28)),
             APPS => rect(0, rows, split, app_space),
+            ROOTS | CHILDREN | TREND => {
+                let index = (id - ROOTS) as i32;
+                rect(split + p(5) + index * tab_w, rows - p(38), tab_w, p(38))
+            }
             FOLDERS => rect(split + 1, rows, w - split - 1, (info - rows).max(1)),
             INFO => rect(
                 split + p(17),
@@ -58,11 +74,12 @@ impl Layout {
                 (footer - info - p(17)).max(1),
             ),
             FIND => rect(right - wbtn, rows - p(34), wbtn, p(28)),
-            RECORD => rect(margin, bottom, wbtn, bar_h),
-            FORGET => rect(margin + wbtn + gap, bottom, wbtn, bar_h),
-            LOCATE => rect(right - 3 * wbtn - 2 * gap, bottom, wbtn, bar_h),
-            CHECK => rect(right - 2 * wbtn - gap, bottom, wbtn, bar_h),
-            CLOSE => rect(right - wbtn, bottom, wbtn, bar_h),
+            RECORD => rect(margin, bottom, bottom_w, bar_h),
+            PERIOD => rect(margin + bottom_w + gap, bottom, bottom_w, bar_h),
+            FORGET => rect(margin + 2 * (bottom_w + gap), bottom, bottom_w, bar_h),
+            LOCATE => rect(right - 3 * bottom_w - 2 * gap, bottom, bottom_w, bar_h),
+            CHECK => rect(right - 2 * bottom_w - gap, bottom, bottom_w, bar_h),
+            CLOSE => rect(right - bottom_w, bottom, bottom_w, bar_h),
             _ => unreachable!(),
         });
         Self {
@@ -137,12 +154,22 @@ impl Window {
             AGAIN => "重新统计",
             SIZE => "按占用",
             GROWTH => "按增长",
+            LEADERS => "子目录榜",
             APPS => "软件空间排行",
-            FOLDERS => "目录明细",
+            FOLDERS => "空间明细",
+            ROOTS => "目录",
+            CHILDREN => "子目录",
+            TREND => "趋势",
+            PERIOD => match &m.period {
+                Period::Last => "对比上次",
+                Period::Days(days) => return format!("近 {days} 天"),
+                Period::Saved(_) => "指定记录",
+            },
             INFO => "",
-            RECORD if m.old.is_some() => "更新记录",
+            RECORD if m.saved() => "已记录",
             RECORD => "记录本次",
             FORGET => "清除记录",
+            FIND if m.tab == Tab::Trend => "设为对比",
             FIND => "反查目录",
             LOCATE => "定位软件",
             CHECK => "卸载预检",
@@ -169,7 +196,11 @@ impl Window {
     pub(super) fn layout(&self) {
         let r = client(self.hwnd);
         let layout = Layout::new(self.scale.get(), r.right, r.bottom);
-        for (id, bounds) in IDS.into_iter().zip(layout.controls) {
+        let trend = self.model.borrow().tab == Tab::Trend;
+        for (id, mut bounds) in IDS.into_iter().zip(layout.controls) {
+            if id == INFO && trend {
+                bounds.top += layout.trend_height(self.scale.get());
+            }
             let control = self.get(id);
             if !control.is_null() {
                 place(control, bounds);
@@ -245,6 +276,61 @@ impl Window {
                 m.time.get(11..).unwrap_or("—")
             ),
         }
+    }
+
+    fn trend_chart(&self, c: &Canvas, r: RECT, m: &Model, fonts: &Fonts) {
+        let p = |n| self.scale.get().px(n);
+        let compact = r.bottom - r.top < p(46);
+        let base = r.bottom - p(if compact { 5 } else { 21 });
+        let width = r.right - r.left;
+        let height = base - r.top;
+        let max = m
+            .panel
+            .iter()
+            .filter_map(|d| d.bytes)
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let n = m.panel.len() as i32;
+        let step = width / n;
+        let bar = (step * 2 / 3).clamp(1, p(30));
+        let selected = self.selection(FOLDERS);
+        c.fill(rect(r.left, base, width, 1), LINE);
+        for (i, d) in m.panel.iter().enumerate() {
+            let x = r.right - (2 * i as i32 + 1) * width / (2 * n) - bar / 2;
+            let h = match d.bytes {
+                Some(b) => ((b as f64 / max as f64 * height as f64).round() as i32).max(p(2)),
+                None => p(2),
+            };
+            let ink = if d.bytes.is_none() {
+                FAINT
+            } else if Some(i) == selected {
+                PROGRAM
+            } else {
+                RELATED
+            };
+            c.fill(rect(x, base - h, bar, h), ink);
+        }
+        if compact {
+            return;
+        }
+        let dates = |d: &Detail| d.title.get(5..16).unwrap_or("统计中").to_owned();
+        if n > 1 {
+            c.text(
+                &dates(&m.panel[n as usize - 1]),
+                rect(r.left, base + 1, width / 2, p(20)),
+                &fonts.small,
+                MUTED,
+                DT_LEFT,
+            );
+        }
+        c.text(
+            &format!("{} 本次", dates(&m.panel[0])),
+            rect(r.left + width / 2, base + 1, width / 2, p(20)),
+            &fonts.small,
+            MUTED,
+            DT_RIGHT,
+        );
     }
 
     pub(super) fn background(&self, dc: HDC) {
@@ -368,7 +454,7 @@ impl Window {
                 DT_LEFT,
             );
         }
-        let (caption, value, ink) = if m.old.is_some() {
+        let (caption, value, ink) = if m.old().is_some() {
             (
                 format!("可比目录  {} / {}", amount.comparable, amount.counted),
                 amount
@@ -401,7 +487,7 @@ impl Window {
             DT_RIGHT,
         );
 
-        let count = if m.old.is_some() {
+        let count = if m.old().is_some() {
             format!("计入 {} / {} 项", view.counted_apps, view.lines.len())
         } else if self.phase.get().running() {
             format!("已统计 {} 项", m.rows.len())
@@ -410,27 +496,12 @@ impl Window {
         };
         c.text(
             &count,
-            rect(pad + p(154), l.rows - p(39), l.split - pad - p(172), p(39)),
+            rect(pad + p(246), l.rows - p(39), l.split - pad - p(259), p(39)),
             &f.small,
             MUTED,
             DT_RIGHT,
         );
         let selected = self.selected_row().and_then(|i| m.rows.get(i));
-        let caption = selected
-            .map(|row| field(&self.all[row.index].name))
-            .unwrap_or_else(|| "目录明细".into());
-        c.text(
-            &caption,
-            rect(
-                l.split + p(17),
-                l.rows - p(39),
-                l.controls[8].left - l.split - p(24),
-                p(39),
-            ),
-            &f.bold,
-            TEXT,
-            DT_LEFT,
-        );
         c.fill(rect(0, l.rows - 1, w, 1), LINE);
         c.fill(rect(l.split, l.rows, 1, l.footer - l.rows), LINE);
         if view.lines.is_empty() {
@@ -460,7 +531,11 @@ impl Window {
             );
         }
         if self.selection(FOLDERS).is_none() {
-            let caption = if selected.is_some() {
+            let caption = if selected.is_some() && m.tab == Tab::Children {
+                "没有可展示的一级子目录"
+            } else if selected.is_some() && m.tab == Tab::Trend {
+                "没有可用于对比的完整目录"
+            } else if selected.is_some() {
                 "没有可展示的目录"
             } else {
                 "选择软件查看目录明细"
@@ -478,6 +553,15 @@ impl Window {
             PALE,
         );
         c.fill(rect(l.split + 1, l.info, w - l.split - 1, 1), LINE);
+        if m.tab == Tab::Trend && l.trend_height(s) > 0 && !m.panel.is_empty() {
+            let chart = rect(
+                l.split + p(17),
+                l.info + p(10),
+                w - l.split - p(36),
+                l.trend_height(s),
+            );
+            self.trend_chart(&c, chart, &m, &f);
+        }
         c.fill(rect(0, l.footer, w, 1), LINE);
         if self.phase.get().running() {
             let units = match self.phase.get() {
@@ -489,8 +573,12 @@ impl Window {
         }
         let record = if let Some(error) = &m.load_error {
             error.clone()
-        } else if let Some(old) = &m.old {
-            format!("对比记录  {}", old.time)
+        } else if m.outdated() {
+            "已有更新的记录，按 F5 重新统计".to_owned()
+        } else if let Some(old) = m.old() {
+            format!("{} 次记录   ·   对比 {}", m.history.records.len(), old.time)
+        } else if m.saved() {
+            "本次已记录，按 F5 重新统计后可对比".to_owned()
         } else {
             "记录本次，下次可对比增长".to_owned()
         };

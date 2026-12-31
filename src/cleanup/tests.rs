@@ -8,6 +8,22 @@ use std::{
 };
 use windows_sys::Win32::System::Registry::*;
 
+mod directories;
+mod links;
+mod verified;
+
+fn isolate_in(
+    chosen: Vec<Candidate>,
+    mode: Mode,
+    entries: &[Entry],
+    roots: &Roots,
+    vault: &Vault,
+    keep: &KeepList,
+    before: &[Entry],
+) -> io::Result<Report> {
+    isolate_checked(chosen, mode, entries, (roots, vault), keep, before, None)
+}
+
 // Display-only fixtures for exercising the native selection and review controls.
 pub(crate) fn sample_scan() -> Scan {
     let entry = fixture("Harbor Mail", "", "", None, true);
@@ -43,6 +59,341 @@ pub(crate) fn sample_scan() -> Scan {
     }
 }
 
+pub(crate) fn sample_deep_scan() -> Scan {
+    let mut scan = sample_scan();
+    let row = &mut scan.items[0];
+    row.entry.icon = r"C:\Program Files\Harbor Mail\HarborMail.exe".into();
+    row.entry.location = Some(r"C:\Program Files\Harbor Mail".into());
+    row.target = Target::VerifiedKey(KeyPath {
+        user: true,
+        view: KEY_WOW64_64KEY,
+        registration: false,
+        path: format!(r"{}\HarborMail.exe", rules::APP_PATHS),
+    });
+    scan.shared[0].1.path = r"C:\ProgramData\Harbor\Shared".into();
+    scan
+}
+
+pub(crate) fn sample_private_data() -> Scan {
+    let mut scan = sample_deep_scan();
+    scan.shared.clear();
+    let mut entry = scan.items[0].entry.clone();
+    entry.source.user = false;
+    entry.publisher = "Harbor LLC".into();
+    entry.version = "3.1.0".into();
+    scan.items = [
+        Target::VerifiedFolder(r"C:\Users\Example\AppData\Local\HarborMail".into(), Contents::Cache),
+        Target::Shortcut(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Harbor\HarborMail\3.1.0\Harbor Mail.lnk".into()),
+        Target::VerifiedKey(KeyPath { user: true, view: KEY_WOW64_64KEY, registration: false,
+            path: r"Software\Harbor\HarborMail".into() }),
+    ].into_iter().map(|target| Candidate {
+        entry: entry.clone(), target, stamp: Stamp { identity: String::new(), revision: 0 },
+    }).collect();
+    for (kind, address, reason, protected) in [
+        (
+            deep::Kind::Folder,
+            r"C:\ProgramData\Harbor",
+            "其他软件也在使用这个目录，已保护。",
+            true,
+        ),
+        (
+            deep::Kind::Preferences,
+            r"HKCU\Software\Harbor LLC\Harbor Mail",
+            "下级键中发现另一款软件的程序路径，已保护整个注册表键。",
+            true,
+        ),
+        (
+            deep::Kind::Folder,
+            r"C:\Users\Example\AppData\Roaming\HarborMail",
+            "仅名称相符，未能从产品设置核实缓存或日志路径。",
+            false,
+        ),
+    ] {
+        scan.deep.findings.push(deep::Finding {
+            reference: None,
+            source: entry.source.clone(),
+            app: entry.name.clone(),
+            kind,
+            address: address.into(),
+            additional: vec![],
+            reason: reason.into(),
+            protected,
+        });
+    }
+    scan
+}
+
+pub(crate) fn sample_startup() -> (Scan, Record) {
+    let mut scan = sample_deep_scan();
+    let entry = scan.items[0].entry.clone();
+    let targets = [
+        Target::Run(keys::RunValue{user:true,view:KEY_WOW64_64KEY,name:"Harbor Mail".into()}),
+        Target::Task(r"\Harbor Mail Update".into()),
+        Target::StartupLink(r"C:\Users\Example\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Harbor Mail.lnk".into()),
+    ];
+    scan.items = targets
+        .into_iter()
+        .map(|target| Candidate {
+            entry: entry.clone(),
+            target,
+            stamp: Stamp {
+                identity: crate::local::sha256(b"fixture").unwrap(),
+                revision: 0,
+            },
+        })
+        .collect();
+    for (kind, address, why) in [
+        (
+            deep::Kind::Task,
+            r"\Harbor LLC\Shared maintenance　·　操作 1",
+            "存在多项操作，保留原任务。",
+        ),
+        (
+            deep::Kind::Startup,
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce  [64 位]　·　Harbor Setup",
+            "一次性启动项可能用于完成安装，已保留。",
+        ),
+    ] {
+        scan.deep.findings.push(deep::Finding {
+            reference: None,
+            source: entry.source.clone(),
+            app: entry.name.clone(),
+            kind,
+            address: address.into(),
+            additional: vec![],
+            reason: why.into(),
+            protected: false,
+        });
+    }
+    let record = Record {
+        id: new_id().unwrap(),
+        name: entry.name,
+        date: "2026-03-18 11:00:00".into(),
+        target: scan.items[1].target.clone(),
+        stamp: scan.items[1].stamp.clone(),
+    };
+    (scan, record)
+}
+
+pub(crate) fn sample_services() -> (Scan, Vec<Record>) {
+    let root = rules::known(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .unwrap()
+        .join("Harbor Mail");
+    let mut entry = fixture("Harbor Mail", "Harbor LLC", "", None, false);
+    entry.icon = root.join("HarborMail.exe").display().to_string();
+    entry.location = Some(root.clone());
+    let mut scan = Scan::default();
+    let mut records = Vec::new();
+    for (name, file) in [
+        ("HarborMailService", "HarborMailSvc.exe"),
+        ("HarborMailDriver", "HarborMailDrv.sys"),
+    ] {
+        let target = Target::Service(deep::services::Unit {
+            name: name.into(),
+            image: root.join(file),
+        });
+        let stamp = Stamp {
+            identity: crate::local::sha256(name.as_bytes()).unwrap(),
+            revision: 0,
+        };
+        records.push(Record {
+            id: new_id().unwrap(),
+            name: entry.name.clone(),
+            date: "2026-03-18 11:00:00".into(),
+            target: target.clone(),
+            stamp: stamp.clone(),
+        });
+        scan.items.push(Candidate {
+            entry: entry.clone(),
+            target,
+            stamp,
+        });
+    }
+    for (kind, name, reason) in [
+        (
+            deep::Kind::Service,
+            "HarborShared",
+            "其他服务仍依赖此项，已保护。",
+        ),
+        (
+            deep::Kind::Driver,
+            "HarborFilter",
+            "设备过滤器引用此驱动，已保护。",
+        ),
+        (deep::Kind::Service, "HarborSync", "服务正在运行，已保护。"),
+        (
+            deep::Kind::Driver,
+            "HarborBoot",
+            "系统启动所需的驱动，已保护。",
+        ),
+    ] {
+        scan.deep.findings.push(deep::Finding {
+            reference: None,
+            source: entry.source.clone(),
+            app: entry.name.clone(),
+            kind,
+            address: format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}　·　ImagePath"),
+            additional: vec![],
+            reason: reason.into(),
+            protected: true,
+        });
+    }
+    (scan, records)
+}
+
+pub(crate) fn sample_components() -> (Scan, Vec<Record>) {
+    use deep::components::{Slot, tests::example};
+    let mut scan = Scan::default();
+    let mut records = Vec::new();
+    for (slot, product) in [
+        (Slot::Inproc, "Harbor Studio"),
+        (Slot::Application, "Harbor Mail"),
+        (Slot::Shared, "Harbor Notes"),
+    ] {
+        let mut b = example(slot);
+        if !b.user {
+            b.file = b
+                .file
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(product)
+                .join(format!("{}.dll", product.replace(' ', "")));
+        }
+        let mut entry = fixture(product, "Harbor LLC", "", None, b.user);
+        entry.location = b.file.parent().map(Path::to_owned);
+        let target = Target::Binding(b);
+        let stamp = Stamp {
+            identity: crate::local::sha256(product.as_bytes()).unwrap(),
+            revision: 0,
+        };
+        records.push(Record {
+            id: new_id().unwrap(),
+            name: product.into(),
+            date: "2026-03-18 11:00:00".into(),
+            target: target.clone(),
+            stamp: stamp.clone(),
+        });
+        scan.items.push(Candidate {
+            entry,
+            target,
+            stamp,
+        });
+    }
+    for (app, kind, path, reason) in [
+        (
+            "Harbor Studio",
+            deep::Kind::Com,
+            r"HKLM\Software\Classes\CLSID\{FD9EAF40-32F3-4011-8225-555C9260BF09}\LocalServer32",
+            "其他组件仍引用这个类，已保护。",
+        ),
+        (
+            "Harbor Mail",
+            deep::Kind::Association,
+            r"HKCU\Software\Classes\HarborMail.File\shell\open\command",
+            "当前默认打开方式仍在使用此命令，已保护。",
+        ),
+        (
+            "Harbor Notes",
+            deep::Kind::SharedDll,
+            r"HKLM\Software\Microsoft\Windows\CurrentVersion\SharedDLLs　·　C:\Program Files\Harbor Notes\Format.dll",
+            "引用计数为 1，无法核实最后一个引用的归属。",
+        ),
+    ] {
+        scan.deep.findings.push(deep::Finding {
+            reference: None,
+            source: fixture(app, "", "", None, true).source,
+            app: app.into(),
+            kind,
+            address: path.into(),
+            additional: vec![],
+            reason: reason.into(),
+            protected: true,
+        });
+    }
+    (scan, records)
+}
+
+pub(crate) fn sample_program_settings() -> (Scan, Vec<Record>) {
+    use deep::components::{Slot, tests::example};
+    let mut scan = Scan::default();
+    let mut records = Vec::new();
+    let file = example(Slot::Local).file;
+    let mut entry = fixture("Harbor Mail", "Harbor LLC", "", None, false);
+    entry.source.view = KEY_WOW64_64KEY;
+    entry.location = file.parent().map(Path::to_owned);
+    entry.icon = file.display().to_string();
+    for slot in [Slot::Layers, Slot::Display] {
+        let mut b = example(slot);
+        b.file = file.clone();
+        b.user = slot == Slot::Display;
+        let target = Target::Binding(b);
+        let stamp = Stamp {
+            identity: crate::local::sha256(target.address().as_bytes()).unwrap(),
+            revision: 0,
+        };
+        records.push(Record {
+            id: new_id().unwrap(),
+            name: entry.name.clone(),
+            date: "2026-03-18 11:00:00".into(),
+            target: target.clone(),
+            stamp: stamp.clone(),
+        });
+        scan.items.push(Candidate {
+            entry: entry.clone(),
+            target,
+            stamp,
+        });
+    }
+    for (slot, app, reason) in [
+        (
+            Slot::Layers,
+            "Harbor Studio",
+            "兼容性设置涉及权限、未知选项或异常数据，整条保留。",
+        ),
+        (
+            Slot::Display,
+            "Harbor Notes",
+            "显示名或发布者不符、字段不完整或含其他设置，已保护。",
+        ),
+        (
+            Slot::Display,
+            "Harbor Reader",
+            "缺少可核实的程序显示名，仅有发布者不能确认归属。",
+        ),
+        (
+            Slot::Layers,
+            "Harbor Chat",
+            "原文件仍存在，或无法确认文件确实缺失。",
+        ),
+    ] {
+        let mut b = example(slot);
+        b.file = file
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(app)
+            .join(format!("{}.exe", app.replace(' ', "")));
+        scan.deep.findings.push(deep::Finding {
+            reference: None,
+            source: fixture(app, "", "", None, true).source,
+            app: app.into(),
+            kind: if slot == Slot::Layers {
+                deep::Kind::Compatibility
+            } else {
+                deep::Kind::MuiCache
+            },
+            address: b.address(),
+            additional: vec![],
+            reason: reason.into(),
+            protected: true,
+        });
+    }
+    (scan, records)
+}
+
 struct Temp {
     root: PathBuf,
     name: String,
@@ -60,6 +411,7 @@ impl Temp {
             name,
             roots: Roots {
                 folders: vec![(apps, true)],
+                ..Roots::default()
             },
         }
     }
@@ -386,7 +738,7 @@ pub(crate) fn fake_uninstaller(fail: bool) -> (Entry, TestKey) {
     (e, key)
 }
 impl TestKey {
-    fn create(path: String, values: &[(&str, String)]) -> Self {
+    pub(super) fn create(path: String, values: &[(&str, String)]) -> Self {
         assert!(path.contains("FoxFixture"));
         unsafe {
             let mut key = null_mut();
@@ -432,6 +784,63 @@ impl Drop for TestKey {
     }
 }
 #[test]
+fn publisher_registry_residue_round_trip_preserves_nested_values_and_other_products() {
+    // Everything, including the renamed backup, stays below one volatile HKCU fixture.
+    let temp = Temp::new();
+    let (vendor_key, _vendor) = test_settings_key();
+    let mut app = temp.app();
+    app.publisher = vendor_key.strip_prefix("Software\\").unwrap().to_owned();
+    let product = format!(r"{vendor_key}\{}", app.name);
+    let nested = format!(r"{product}\Settings");
+    let sibling = format!(r"{product} Plus");
+    let _prefs = TestKey::create(product.clone(), &[]);
+    let _nested = TestKey::create(nested.clone(), &[]);
+    let _neighbor = TestKey::create(sibling.clone(), &[]);
+    crate::local::write(&nested, "Payload", b"keep my settings").unwrap();
+    crate::local::write(&sibling, "Payload", b"neighbor").unwrap();
+    let read = |path: &str| crate::local::read(path, "Payload", 64).unwrap();
+    let entries = std::slice::from_ref(&app);
+    assert!(registry::absent(&app.source));
+    let vault = temp.vault();
+    for purge in [false, true] {
+        let result = scan(entries, Mode::After, entries);
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(
+            result.items[0].detail(),
+            format!(r"HKCU\{product}  [64 位]")
+        );
+        let report = isolate_in(
+            result.items,
+            Mode::After,
+            entries,
+            &temp.roots,
+            &vault,
+            &KeepList::default(),
+            entries,
+        )
+        .unwrap();
+        assert_eq!(report.successes, 1, "{:?}", report.rows);
+        assert_eq!(read(&nested), None);
+        let (mut entries, skipped) = vault.list(&temp.roots).unwrap();
+        assert_eq!((entries.len(), skipped), (1, 0));
+        let item = entries.pop().unwrap();
+        let moved = format!(r"{vendor_key}\{}\Settings", item.id());
+        assert_eq!(
+            read(&moved).as_deref(),
+            Some(b"keep my settings".as_slice())
+        );
+        item.finish(&vault, &temp.roots, purge).unwrap();
+        assert_eq!(read(&moved), None);
+        assert_eq!(
+            read(&nested).as_deref(),
+            (!purge).then_some(b"keep my settings".as_slice())
+        );
+        assert_eq!(read(&sibling).as_deref(), Some(b"neighbor".as_slice()));
+    }
+    assert!(scan(entries, Mode::After, entries).items.is_empty());
+}
+
+#[test]
 fn force_and_recovery_against_synthetic_uninstall_registration() {
     let temp = Temp::new();
     let app = temp.app();
@@ -451,7 +860,16 @@ fn force_and_recovery_against_synthetic_uninstall_registration() {
     assert!(registry::unchanged(&app));
     let preview = discover(std::slice::from_ref(&app), Mode::Preview, &temp.roots, &[]);
     assert_eq!(preview.items.len(), 2);
-    assert!(isolate(preview.items, Mode::Preview, &KeepList::default(), &[]).is_err());
+    assert!(
+        isolate(
+            preview.items,
+            Mode::Preview,
+            &KeepList::default(),
+            &[],
+            None
+        )
+        .is_err()
+    );
     assert!(
         discover(std::slice::from_ref(&app), Mode::After, &temp.roots, &[])
             .items
@@ -544,6 +962,57 @@ fn force_and_recovery_against_synthetic_uninstall_registration() {
 }
 
 #[test]
+fn stale_name_match_cannot_move_another_products_data_or_registry_path() {
+    let temp = Temp::new();
+    let _ = temp.data();
+    let app = temp.app();
+    let name = format!(
+        "FoxNeighbor{}",
+        new_id().unwrap().trim_start_matches(PREFIX)
+    );
+    let mut other = fixture(&name, "", "", None, true);
+    let other_path = temp.root.join("ProductB");
+    other.location = Some(other_path.clone());
+    let prefs = format!(r"Software\{}", app.name);
+    let _settings = TestKey::create(
+        prefs.clone(),
+        &[("InstallDir", other_path.display().to_string())],
+    );
+    let entries = std::slice::from_ref(&app);
+    let initial = discover(entries, Mode::After, &temp.roots, &[]);
+    assert_eq!(initial.items.len(), 2);
+    let nested = temp.folder().join(&name);
+    fs::create_dir(&nested).unwrap();
+    let document = nested.join("data.txt");
+    fs::write(&document, b"neighbor").unwrap();
+    let before = [app.clone(), other];
+    let current = discover(entries, Mode::After, &temp.roots, &before);
+    assert!(current.items.is_empty());
+    assert_eq!(current.deep.findings.len(), 2);
+    assert!(current.deep.findings.iter().all(|f| f.protected));
+    let result = isolate_in(
+        initial.items,
+        Mode::After,
+        entries,
+        &temp.roots,
+        &temp.vault(),
+        &KeepList::default(),
+        &before,
+    )
+    .unwrap();
+    assert_eq!(result.successes, 0);
+    assert_eq!(fs::read(&document).unwrap(), b"neighbor");
+    assert_eq!(
+        keys::Reader::open(true, KEY_WOW64_64KEY, &prefs)
+            .unwrap()
+            .text("InstallDir")
+            .unwrap(),
+        Some(other_path.display().to_string())
+    );
+    assert!(temp.vault().list(&temp.roots).unwrap().0.is_empty());
+}
+
+#[test]
 fn shared_directory_stays_excluded_after_both_registrations_disappear() {
     let temp = Temp::new();
     let stale = temp.data();
@@ -627,15 +1096,79 @@ fn desktop_scan_coverage() {
     let folders = scan
         .items
         .iter()
-        .filter(|c| matches!(c.target, Target::Folder(_)))
+        .filter(|c| matches!(c.target, Target::Folder(_) | Target::VerifiedFolder(..)))
         .count();
     assert!(scan.items.iter().all(|c| !c.target.registration()));
+    let mut actionable = std::collections::BTreeMap::new();
+    for item in scan.items.iter().filter(|c| c.deep_match()) {
+        *actionable.entry(item.target.label()).or_insert(0) += 1;
+    }
+    println!("Deep matches for review: {actionable:?}");
+    let automatic = scan.items.iter().filter(|c| c.autostart()).count();
+    let services = scan.items.iter().filter(|c| c.service()).count();
+    let bindings = scan.items.iter().filter(|c| c.binding()).count();
+    let settings = scan.items.iter().filter(|c| c.program_setting()).count();
+    println!("Program settings for review: {settings}");
+    let links = scan
+        .items
+        .iter()
+        .filter(|c| matches!(c.target, Target::Shortcut(_) | Target::UninstallLink(_)))
+        .count();
+    let mut groups = std::collections::BTreeMap::new();
+    let mut blocked = std::collections::BTreeMap::new();
+    let mut clues = std::collections::BTreeMap::new();
+    let actions: HashSet<_> = scan
+        .items
+        .iter()
+        .map(|c| c.detail().to_lowercase())
+        .collect();
+    let mut protected = 0;
+    let mut pending_groups = 0;
+    let mut pending_links = 0;
+    for item in &scan.deep.findings {
+        *groups.entry(item.kind.label()).or_insert(0) += 1;
+        let confirmed = std::iter::once(&item.address)
+            .chain(&item.additional)
+            .filter(|address| scan.deep.links.proofs.reason(address).is_some())
+            .count();
+        if confirmed > 0 {
+            assert!(
+                !item.protected && matches!(item.kind, deep::Kind::Shortcut | deep::Kind::Folder)
+            );
+            pending_groups += 1;
+            pending_links += confirmed;
+        }
+        if item.protected {
+            *blocked.entry(item.kind.label()).or_insert(0) += 1;
+        } else {
+            let (groups, sources) = clues.entry(item.kind.label()).or_insert((0, 0));
+            *groups += 1;
+            *sources += 1 + item.additional.len();
+        }
+        protected += usize::from(item.protected);
+        for address in std::iter::once(&item.address).chain(&item.additional) {
+            assert!(!actions.contains(&address.to_lowercase()));
+        }
+    }
+    println!("Read-only clues (groups, sources): {clues:?}");
     println!(
-        "Desktop scan: {} visible, {} with candidates, {} directories, {} registry keys, {} shared, {} skipped. Duration {:?}.",
+        "Awaiting post-uninstall verification: {pending_groups} groups, {pending_links} locations."
+    );
+    println!("Protected subset by kind: {blocked:?}");
+    println!(
+        "Deep scan: {} checks, {} tasks, {} findings, {protected} protected, {} unreadable, truncated {}. {groups:?}",
+        scan.deep.checked,
+        scan.deep.tasks,
+        scan.deep.findings.len(),
+        scan.deep.unreadable,
+        scan.deep.truncated
+    );
+    println!(
+        "Desktop scan: {} visible, {} with candidates, {} directories, {} registry keys, {links} shortcuts, {automatic} autostarts, {services} services/drivers, {bindings} component values, {} shared, {} skipped. Duration {:?}.",
         entries.len(),
         apps.len(),
         folders,
-        scan.items.len() - folders,
+        scan.items.len() - folders - links - automatic - services - bindings,
         scan.shared.len(),
         scan.skipped,
         started.elapsed()
@@ -825,4 +1358,105 @@ fn an_ancestor_cannot_be_renamed_until_pins_are_released() {
     drop(pins);
     fs::rename(&apps, &other).unwrap();
     assert!(other.exists() && !apps.exists());
+}
+
+#[test]
+fn install_paths_receipts_reopen_without_confusing_a_key_and_two_values() {
+    let t = Temp::new();
+    let hash = crate::local::sha256(b"reviewed test evidence").unwrap();
+    let path = format!(r"Software\{}", t.name);
+    let raw = format!(
+        "{path}\t{}\t{hash}\t{hash}",
+        t.folder().join("MailClient.exe").display()
+    );
+    let mut rows = Vec::new();
+    for user in [false, true] {
+        let target = Target::Install(Box::new(
+            deep::settings::Install::decode(user, KEY_WOW64_64KEY, &raw).unwrap(),
+        ));
+        let row = Record {
+            id: new_id().unwrap(),
+            name: t.name.clone(),
+            date: "2026-12-31 12:15:12".into(),
+            target,
+            stamp: Stamp {
+                identity: hash.clone(),
+                revision: 17,
+            },
+        };
+        assert_eq!(row.detail().contains("Path + Path64"), user);
+        t.vault().save(&row, &t.roots).unwrap();
+        rows.push(row);
+    }
+    let vault = t.vault();
+    let (reopened, skipped) = vault.list(&t.roots).unwrap();
+    assert_eq!((reopened.len(), skipped), (2, 0));
+    assert!(rows.iter().all(|r| reopened.contains(r)));
+    for row in rows {
+        vault.verify(&row, &t.roots).unwrap();
+        let mut changed = row.clone();
+        changed.stamp.revision += 1;
+        assert!(vault.verify(&changed, &t.roots).is_err());
+        vault.forget(&row, &t.roots).unwrap();
+    }
+    assert!(vault.list(&t.roots).unwrap().0.is_empty());
+}
+
+#[test]
+fn app_path_receipt_checks_the_program_even_if_the_name_is_unchanged() {
+    // Real file and journal, but no actual shell registration.
+    let t = Temp::new();
+    let folder = t.folder();
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("HarborMail.exe");
+    let key = KeyPath {
+        user: true,
+        view: KEY_WOW64_64KEY,
+        registration: false,
+        path: format!(r"{}\HarborMail.exe", rules::APP_PATHS),
+    };
+    let values = keys::Values::from([("".into(), path.display().to_string())]);
+    let pin = |expected: Option<&str>| deep::verified::pin_alias(&key, &values, expected);
+    let missing = pin(None).unwrap().id;
+    assert_eq!(missing, "missing");
+    fs::write(&path, b"not an executable").unwrap();
+    assert!(pin(Some(&missing)).is_none());
+    let locked = pin(None).unwrap();
+    let image = locked.id.clone();
+    assert!(digest(&image));
+    let moved = folder.join("Previous.bin");
+    assert!(fs::rename(&path, &moved).is_err());
+    drop(locked);
+    let hash = crate::local::sha256(b"reviewed registry values").unwrap();
+    let vault = t.vault();
+    for identity in [
+        hash.clone(),
+        format!("{hash}|missing"),
+        format!("{hash}|{image}"),
+    ] {
+        let row = Record {
+            id: new_id().unwrap(),
+            name: t.name.clone(),
+            date: "2026-12-31 12:15:12".into(),
+            target: Target::VerifiedKey(key.clone()),
+            stamp: Stamp {
+                identity,
+                revision: 17,
+            },
+        };
+        vault.save(&row, &t.roots).unwrap();
+        let (rows, skipped) = vault.list(&t.roots).unwrap();
+        assert_eq!((rows.as_slice(), skipped), (std::slice::from_ref(&row), 0));
+        vault.verify(&row, &t.roots).unwrap();
+        vault.forget(&row, &t.roots).unwrap();
+    }
+    assert!(pin(Some(&image)).is_some());
+    fs::rename(&path, &moved).unwrap();
+    assert!(pin(Some(&image)).is_none());
+    fs::write(&path, b"not an executable").unwrap();
+    assert!(pin(Some(&image)).is_none());
+    assert!(pin(Some(&missing)).is_none());
+    assert!(keys::alias_parts(&format!("{hash}|missing|{image}")).is_none());
+    assert!(keys::alias_parts(&format!("{hash}|")).is_none());
+    assert!(keys::alias_parts(&format!("prefs|{image}")).is_none());
 }

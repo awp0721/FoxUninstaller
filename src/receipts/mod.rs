@@ -182,9 +182,17 @@ impl Receipt {
         selected: &[usize],
         cancelled: bool,
     ) {
+        if let Some(report) = &scan.analysis {
+            self.push(State::Info, "卸载前后对比", report.receipt());
+        }
         let chosen: HashSet<_> = selected.iter().copied().collect();
+        let menus: Vec<_> = selected
+            .iter()
+            .filter_map(|&i| scan.items.get(i))
+            .filter(|c| c.menu_folder())
+            .collect();
         for (i, c) in scan.items.iter().enumerate() {
-            if chosen.contains(&i) && !cancelled {
+            if !cancelled && (chosen.contains(&i) || menus.iter().any(|m| m.includes_link(c))) {
                 continue;
             }
             let (state, reason) = if c.kept(keep) {
@@ -214,11 +222,32 @@ impl Receipt {
                 format!("{unknown} 项登记无法读取，扫描结果可能不完整。"),
             );
         }
-        if scan.items.is_empty() && scan.shared.is_empty() && scan.skipped == 0 {
+        let warning = scan.deep.warning();
+        if !scan.deep.findings.is_empty() || !warning.is_empty() {
+            // No raw startup commands, shortcut targets, or list of COM keys
+            // in persistent history. These are read-only associations.
+            let mut groups = std::collections::BTreeMap::new();
+            for finding in &scan.deep.findings {
+                *groups.entry(finding.kind.label()).or_insert(0) += 1;
+            }
+            let summary = groups
+                .into_iter()
+                .map(|(name, n)| format!("{name} {n} 项"))
+                .collect::<Vec<_>>()
+                .join("、");
+            self.push(
+                State::Info,
+                "深度检测 · 只读",
+                format!(
+                    "{} 项仅供核对，未隔离。{warning}\n{summary}",
+                    scan.deep.findings.len()
+                ),
+            );
+        } else if scan.items.is_empty() && scan.shared.is_empty() && scan.skipped == 0 {
             self.push(
                 State::Info,
                 "未发现可隔离的残留",
-                "已检查可访问的专属目录和注册表项。系统路径和不确定的匹配不在处理范围。",
+                "已检查可访问的专属目录、注册表项和快捷方式。系统路径和不确定的匹配不在处理范围。",
             );
         }
     }

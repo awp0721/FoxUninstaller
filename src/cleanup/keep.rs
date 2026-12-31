@@ -6,6 +6,10 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Scope {
     Folder,
+    Task,
+    Service,
+    Binding(bool, u32),
+    Run(bool, u32),
     UserKey,
     MachineKey(u32),
 }
@@ -20,11 +24,21 @@ pub struct KeepPath {
 impl KeepPath {
     pub(super) fn from_target(target: &Target) -> Option<Self> {
         let (scope, normalized) = match target {
-            Target::Folder(path) => {
+            Target::Retired(link) => (Scope::Folder, rules::lower(&link.path)),
+            Target::Run(v) => (Scope::Run(v.user, v.view), v.name.to_lowercase()),
+            Target::Task(name) => (Scope::Task, name.to_lowercase()),
+            Target::Service(unit) => (Scope::Service, unit.name.to_lowercase()),
+            Target::Binding(b) => (Scope::Binding(b.user, b.view), b.address().to_lowercase()),
+            Target::Folder(path)
+            | Target::VerifiedFolder(path, _)
+            | Target::Shortcut(path)
+            | Target::UninstallLink(path)
+            | Target::StartupLink(path) => {
                 let raw = path.to_str()?;
                 command::local_path(raw)?;
                 // Known folders and usernames need not be valid product names.
-                if !rules::segment(path.file_name()?.to_str()?)
+                let child = matches!(target, Target::VerifiedFolder(_, super::Contents::Child));
+                if !child && !rules::segment(path.file_name()?.to_str()?)
                     || raw
                         .trim_end_matches(['\\', '/'])
                         .split(['\\', '/'])
@@ -35,16 +49,27 @@ impl KeepPath {
                 }
                 (Scope::Folder, rules::lower(path))
             }
-            Target::Key(key) if !key.registration && rules::valid_key(key) => {
+            Target::Install(s) => {
+                // Keep the same scope as an ordinary key so a parent cannot
+                // move across an exclusion of these two values.
+                let k = &s.key;
+                let scope = if k.user {
+                    Scope::UserKey
+                } else {
+                    Scope::MachineKey(k.view)
+                };
+                (scope, k.path.to_lowercase())
+            }
+            Target::Key(key) | Target::VerifiedKey(key) if rules::valid_leaf(key) => {
                 // HKCU\Software is shared across views for these preference keys.
                 let scope = if key.user {
                     Scope::UserKey
                 } else {
-                    Scope::MachineKey(key.view)
+                    Scope::MachineKey(key.physical_view())
                 };
                 (scope, key.path.to_lowercase())
             }
-            Target::Key(_) => return None,
+            Target::Key(_) | Target::VerifiedKey(_) => return None,
         };
         Some(Self {
             scope,

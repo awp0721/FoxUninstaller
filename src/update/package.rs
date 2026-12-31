@@ -10,34 +10,11 @@ use std::{
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
-    ptr::{null, null_mut},
+    ptr::null_mut,
 };
 use windows_sys::Win32::{Security::Cryptography::*, Storage::FileSystem::*};
 
-fn sha256(bytes: &[u8]) -> Result<String, String> {
-    let len = u32::try_from(bytes.len()).map_err(|_| "更新包过大。")?;
-    let mut hash = [0u8; 32];
-    if unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            null(),
-            0,
-            bytes.as_ptr(),
-            len,
-            hash.as_mut_ptr(),
-            32,
-        )
-    } < 0
-    {
-        return Err("系统无法计算 SHA-256。".into());
-    }
-    use std::fmt::Write;
-    let mut result = String::from("sha256:");
-    for byte in hash {
-        write!(result, "{byte:02x}").unwrap();
-    }
-    Ok(result)
-}
+use crate::local::sha256;
 
 // All PE offsets originate in 16/32-bit fields. On our x64 target the sums
 // fit in usize. Keep every read bounded by its containing slice.

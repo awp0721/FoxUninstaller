@@ -1,6 +1,6 @@
 [package]
 name = "fox-uninstaller"
-version = "0.6.1"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.88"
 description = "A small portable uninstaller for Windows desktop apps"
@@ -12,8 +12,15 @@ name = "FoxUninstaller"
 path = "src/main.rs"
 
 [dependencies]
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
+] }
 serde_json = "1.0"
 windows-sys = { version = "0.61.2", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
@@ -21,12 +28,20 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_Services",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_Storage_FileSystem",

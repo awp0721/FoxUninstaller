@@ -1,6 +1,15 @@
-//! Only rename explicitly reviewed registry keys. Never follow registry symbolic links.
+//! Rename reviewed keys or transfer a single reviewed value. Never follow registry symbolic links.
+mod component;
+mod leaf;
+pub(super) mod pair;
+mod read;
+mod startup;
+mod transaction;
 use super::{KeyPath, Stamp, is_isolated, rules};
 use crate::{registry, wide};
+pub(super) use leaf::{Values, alias_parts, inspect_leaf};
+pub(super) use read::Reader;
+pub(super) use startup::{RUN, RunValue};
 use std::{
     io,
     ptr::{null, null_mut},
@@ -49,7 +58,7 @@ impl Key {
         let rc = unsafe {
             RegQueryValueExW(
                 k.0,
-                wide("SymbolicLinkValue").as_ptr(),
+                windows_sys::w!("SymbolicLinkValue"),
                 null_mut(),
                 &mut kind,
                 null_mut(),
@@ -65,8 +74,22 @@ impl Key {
         Ok(k)
     }
     fn open(k: &KeyPath, access: u32) -> io::Result<Self> {
-        let mut parent = None;
-        let mut segments = k.path.split('\\').peekable();
+        // HKCU\Software\Classes is itself a Windows registry link. Address
+        // only the documented physical hive for our token, never its link target.
+        let classes = r"Software\Classes";
+        let (mut parent, path) =
+            if k.user && (k.path == classes || k.path.starts_with(r"Software\Classes\")) {
+                let sid = super::account::current_sid().ok_or_else(invalid)?;
+                let key = Self::child(HKEY_USERS, &format!("{sid}_Classes"), KEY_READ, k.view)
+                    .map_err(|_| invalid())?;
+                if k.path == classes {
+                    return Ok(key);
+                }
+                (Some(key), &k.path[classes.len() + 1..])
+            } else {
+                (None, k.path.as_str())
+            };
+        let mut segments = path.split('\\').peekable();
         while let Some(part) = segments.next() {
             let root = parent
                 .as_ref()
@@ -76,12 +99,15 @@ impl Key {
             } else {
                 access
             };
-            parent = Some(Self::child(root, part, rights, k.view)?);
+            parent = Some(Self::child(root, part, rights, k.physical_view())?);
         }
         parent.ok_or_else(invalid)
     }
     fn value(&self, name: &str) -> io::Result<Option<(u32, Vec<u8>)>> {
-        let (mut kind, mut len) = (0, 256u32);
+        self.bounded_value(name, 256)
+    }
+    fn bounded_value(&self, name: &str, mut len: u32) -> io::Result<Option<(u32, Vec<u8>)>> {
+        let mut kind = 0;
         let mut data = vec![0u8; len as usize];
         let rc = unsafe {
             RegQueryValueExW(
@@ -136,6 +162,12 @@ impl Key {
                 _ => return Err(invalid()),
             }
         };
+        Ok(Stamp {
+            identity: identity.to_owned(),
+            revision: self.last_write()?,
+        })
+    }
+    fn last_write(&self) -> io::Result<u64> {
         let mut ft = FILETIME::default();
         result(unsafe {
             RegQueryInfoKeyW(
@@ -153,10 +185,7 @@ impl Key {
                 &mut ft,
             )
         })?;
-        Ok(Stamp {
-            identity: identity.to_owned(),
-            revision: ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64,
-        })
+        Ok(((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64)
     }
     fn verified(&self, id: &str) -> io::Result<()> {
         if self.value(MARKER)? == Some((REG_BINARY, id.as_bytes().to_vec())) {
@@ -175,12 +204,13 @@ impl KeyPath {
             .ok_or_else(invalid)
     }
     fn sibling(&self, id: &str) -> io::Result<Self> {
-        if !is_isolated(id) || !rules::valid_key(self) {
+        if !is_isolated(id) || !(rules::valid_key(self) || rules::app_path(self)) {
             return Err(invalid());
         }
         let (base, _) = self.path.rsplit_once('\\').ok_or_else(invalid)?;
         Ok(Self {
             path: format!(r"{base}\{id}"),
+            view: self.physical_view(),
             ..self.clone()
         })
     }
@@ -194,12 +224,37 @@ pub fn inspect(k: &KeyPath) -> io::Result<Stamp> {
 }
 pub fn isolate(k: &KeyPath, id: &str, expected: &Stamp) -> io::Result<()> {
     k.sibling(id)?;
+    let (registry, image) = leaf::split_stamp(k, expected)?;
+    let expected = registry.as_ref();
     let key = Key::open(k, KEY_READ | KEY_WRITE | DELETE)?;
-    if key.stamp(k.registration)? != *expected {
+    let mut actual = key.stamp(k.registration)?;
+    let _pin = if expected.is_digest() && rules::valid_leaf(k) {
+        let (digest, values) = key.leaf_values(true)?;
+        actual.identity = digest;
+        if rules::app_path(k) {
+            // New transfers must include file evidence, even for a missing EXE.
+            let id = image.ok_or_else(invalid)?;
+            Some(super::deep::verified::pin_alias(k, &values, Some(id)).ok_or_else(invalid)?)
+        } else {
+            None
+        }
+    } else if rules::app_path(k) {
+        return Err(invalid());
+    } else {
+        None
+    };
+    if actual != *expected {
         return Err(invalid());
     }
     key.set(MARKER, REG_BINARY, id.as_bytes())?;
-    if let Err(e) = key.rename(id) {
+    let rename = || {
+        if expected.is_digest() {
+            key.matches_leaf(expected)?;
+        }
+        key.verified(id)?;
+        key.rename(id)
+    };
+    if let Err(e) = rename() {
         let _ = key.remove(MARKER);
         return Err(e);
     }
@@ -213,13 +268,46 @@ pub fn isolate(k: &KeyPath, id: &str, expected: &Stamp) -> io::Result<()> {
     }
     Ok(())
 }
-pub fn restore(k: &KeyPath, id: &str, expected: &Stamp) -> io::Result<()> {
+pub fn restore(k: &KeyPath, id: &str, expected: &Stamp, product: Option<&str>) -> io::Result<()> {
     let from = k.sibling(id)?;
+    let (registry, image) = leaf::split_stamp(k, expected)?;
+    let expected = registry.as_ref();
     let key = Key::open(&from, KEY_READ | KEY_WRITE | DELETE)?;
     key.verified(id)?;
+    if expected.is_digest() || rules::app_path(k) {
+        key.matches_leaf(expected)?;
+    }
     if k.registration && !matches!(expected.identity.as_str(), "zero" | "absent") {
         return Err(invalid());
     }
+    let _pin = if rules::app_path(k) {
+        let name = product.ok_or_else(invalid)?;
+        let (digest, values) = key.leaf_values(false)?;
+        if digest != expected.identity {
+            return Err(invalid());
+        }
+        let pin = super::deep::verified::pin_alias(k, &values, image).ok_or_else(|| {
+            io::Error::other("应用路径的原程序已变化或无法确认身份，已保留备份。")
+        })?;
+        let require_owner = image.is_none() && pin.id != "missing";
+        if !super::deep::verified::restore_alias(k, name, &values, require_owner)
+            || !super::deep::verified::unshadowed(k.user, k.leaf()?)
+        {
+            return Err(io::Error::other(
+                "启动名称或程序路径已有其他使用者，或无法核实登记，已保留备份。",
+            ));
+        }
+        if pin.id == "missing"
+            && super::deep::verified::pin_alias(k, &values, Some("missing")).is_none()
+        {
+            return Err(invalid());
+        }
+        key.verified(id)?;
+        key.matches_leaf(expected)?;
+        Some(pin)
+    } else {
+        None
+    };
     // RegRenameKey fails on a name collision. Leave the original backup intact on conflict.
     key.rename(k.leaf()?)?;
     if k.registration {
@@ -269,8 +357,11 @@ fn delete_children(key: &Key, view: u32, depth: usize) -> io::Result<()> {
         result(unsafe { RegDeleteKeyExW(key.0, wide(&part).as_ptr(), view, 0) })?;
     }
 }
-pub fn purge(k: &KeyPath, id: &str) -> io::Result<()> {
+pub fn purge(k: &KeyPath, id: &str, expected: &Stamp) -> io::Result<()> {
     let from = k.sibling(id)?;
+    // Purging an isolated alias only checks its backup, never the live file.
+    let (registry, _) = leaf::split_stamp(k, expected)?;
+    let expected = registry.as_ref();
     let (base, _) = from.path.rsplit_once('\\').ok_or_else(invalid)?;
     let parent = Key::open(
         &KeyPath {
@@ -279,11 +370,16 @@ pub fn purge(k: &KeyPath, id: &str) -> io::Result<()> {
         },
         KEY_READ | KEY_WRITE,
     )?;
-    let key = Key::child(parent.0, id, KEY_READ | KEY_WRITE | DELETE, k.view)?;
+    let key = Key::child(parent.0, id, KEY_READ | KEY_WRITE | DELETE, from.view)?;
     key.verified(id)?;
-    delete_children(&key, k.view, 0)?;
+    if expected.is_digest() || rules::app_path(k) {
+        // RegDeleteKeyEx also refuses a child created after this check.
+        key.matches_leaf(expected)?;
+    } else {
+        delete_children(&key, from.view, 0)?;
+    }
     key.verified(id)?;
-    result(unsafe { RegDeleteKeyExW(parent.0, wide(id).as_ptr(), k.view, 0) })
+    result(unsafe { RegDeleteKeyExW(parent.0, wide(id).as_ptr(), from.view, 0) })
 }
 
 pub fn backup_exists(k: &KeyPath, id: &str) -> io::Result<()> {
